@@ -30,6 +30,7 @@ class ActiveTunnelSummaryViewModel:
     host: str
     remote_port: int
     operation_id: str | None = None
+    expires: str = ""
 
     @property
     def local_address(self) -> str:
@@ -37,7 +38,8 @@ class ActiveTunnelSummaryViewModel:
 
     @property
     def display_text(self) -> str:
-        return f"{self.name} · {self.connection_copy_text('mapping')}"
+        timing = f" · 만료 {self.expires}" if self.expires else ""
+        return f"{self.name} · {self.connection_copy_text('mapping')}{timing}"
 
     def connection_copy_text(self, copy_format: str = "host_port") -> str:
         formats = {

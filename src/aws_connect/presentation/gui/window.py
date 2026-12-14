@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QStackedWidget,
     QSystemTrayIcon,
@@ -73,6 +74,7 @@ from aws_connect.application.winfsp_runtime import WinFspRuntimeService
 from aws_connect.domain.aws_profile import (
     DEFAULT_SESSION_DURATION_HOURS,
     SESSION_DURATION_HOURS,
+    default_mfa_arn,
     is_long_session_duration,
 )
 from aws_connect.domain.errors import ApplicationError, ConfigurationError
@@ -357,6 +359,11 @@ class ProfileDialog(QDialog):
         self.mfa_enabled = QCheckBox("세션 토큰 발급 시 MFA 사용 (선택)")
         self.mfa_enabled.setObjectName("profile_mfa_enabled")
         self.mfa_enabled.setChecked(True)
+        self._mfa_override: str | None = None
+        self.mfa_device_button = QPushButton("MFA 장치 설정…")
+        self.mfa_device_button.setObjectName("profile_mfa_device_button")
+        self.mfa_device_button.clicked.connect(self._edit_mfa_device)
+        self.mfa_enabled.toggled.connect(self.mfa_device_button.setEnabled)
         self.session_duration = QComboBox()
         self.session_duration.setObjectName("profile_session_duration")
         self.session_duration.setAccessibleName("인증 유지 시간")
@@ -398,7 +405,10 @@ class ProfileDialog(QDialog):
         add_field("Access Key ID", self.access_key, 2, 0, 2)
         add_field("Secret Access Key", self.secret_key, 3, 0, 2)
         editor.addLayout(form)
-        editor.addWidget(self.mfa_enabled)
+        mfa_actions = QHBoxLayout()
+        mfa_actions.addWidget(self.mfa_enabled, 1)
+        mfa_actions.addWidget(self.mfa_device_button)
+        editor.addLayout(mfa_actions)
         duration_block = QWidget()
         duration_layout = QVBoxLayout(duration_block)
         duration_layout.setContentsMargins(0, 4, 0, 0)
@@ -499,6 +509,7 @@ class ProfileDialog(QDialog):
 
     def _show_new_editor(self) -> None:
         self._selected_id = None
+        self._mfa_override = None
         for field in (
             self.name,
             self.account,
@@ -529,6 +540,7 @@ class ProfileDialog(QDialog):
         profile_id = int(selected_data)
         profile = self._profiles[profile_id]
         self._selected_id = profile_id
+        self._mfa_override = None
         self.name.setText(profile.name)
         self.account.setText(profile.account_id)
         self.user.setText(profile.user_id)
@@ -545,6 +557,9 @@ class ProfileDialog(QDialog):
     def _request_save(self) -> None:
         access_key = self.access_key.text() or None
         secret_key = self.secret_key.text() or None
+        mfa_arn = self._mfa_override
+        if mfa_arn == "":
+            mfa_arn = default_mfa_arn(self.account.text().strip(), self.user.text().strip())
         self.save_requested.emit(
             SaveProfileRequest(
                 name=self.name.text().strip(),
@@ -553,14 +568,27 @@ class ProfileDialog(QDialog):
                 user_id=self.user.text().strip(),
                 access_key=access_key,
                 secret_key=secret_key,
-                # The implementation-level MFA ARN is derived for new profiles and
-                # preserved by ProfileService for edits.
-                mfa_arn=None,
+                mfa_arn=mfa_arn,
                 mfa_enabled=self.mfa_enabled.isChecked(),
                 session_duration_hours=int(self.session_duration.currentData()),
                 profile_id=self._selected_id,
             )
         )
+
+    def _edit_mfa_device(self) -> None:
+        selected_id = self._selected_id
+        profile = self._profiles.get(selected_id) if selected_id is not None else None
+        current = self._mfa_override
+        if current is None:
+            current = profile.mfa_arn if profile is not None else ""
+        value, accepted = QInputDialog.getText(
+            self,
+            "MFA 장치 설정",
+            "장치 ARN (비워 두면 기본 장치 사용)",
+            text=current,
+        )
+        if accepted:
+            self._mfa_override = value.strip()
 
     def _session_duration_changed(self, _index: int) -> None:
         value = self.session_duration.currentData()
@@ -662,6 +690,8 @@ class ProfileDialog(QDialog):
 class MainWindow(QMainWindow):
     """The Phase 4 application shell backed only by Application Services."""
 
+    shutdown_finished = Signal()
+
     def __init__(
         self,
         profiles: ProfileService,
@@ -704,6 +734,7 @@ class MainWindow(QMainWindow):
         self._s3_drives = s3_drives
         self._winfsp_runtime = winfsp_runtime
         self._tray: QSystemTrayIcon | None = None
+        self._close_confirmation: QMessageBox | None = None
         self._settings = settings
         self._activity_logs = activity_logs
         self._diagnostic_logs = diagnostic_logs
@@ -719,6 +750,9 @@ class MainWindow(QMainWindow):
         self._connection_lifecycle = connection_lifecycle
         self._profile_summaries: list[ProfileSummary] = []
         self._active_profile_id: int | None = None
+        self._switching_profile = False
+        self._saving_profile = False
+        self._after_profile_switch: Callable[[], None] | None = None
         self.feature_data_revision = 0
         self.last_error: GuiErrorViewModel | None = None
         self.error_dialog: QMessageBox | None = None
@@ -729,16 +763,16 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1024, 720)
         self.resize(1424, 894)
         self._build_ui()
-        if s3_drives is not None and QSystemTrayIcon.isSystemTrayAvailable():
+        if QSystemTrayIcon.isSystemTrayAvailable():
             self._tray = QSystemTrayIcon(gui_icon("logo.ico"), self)
             self._tray.setToolTip(APPLICATION_NAME)
             menu = QMenu(self)
-            menu.addAction("AWS-SSM-KIT 열기", self._show_from_tray)
-            menu.addAction("완전 종료", self.request_quit)
+            menu.addAction("AWS-SSM-KIT 열기", self.show_main_window)
+            menu.addAction("완전 종료", self._confirm_close)
             self._tray.setContextMenu(menu)
             self._tray.activated.connect(
                 lambda reason: (
-                    self._show_from_tray()
+                    self.show_main_window()
                     if reason == QSystemTrayIcon.ActivationReason.DoubleClick
                     else None
                 )
@@ -750,6 +784,7 @@ class MainWindow(QMainWindow):
         self._apply_header(empty_authentication_header())
         if auto_start:
             QTimer.singleShot(0, self.reload_profiles)
+            QTimer.singleShot(0, self._recover_rds_cleanup)
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -784,6 +819,8 @@ class MainWindow(QMainWindow):
             )
             self.ec2_page.error_raised.connect(self._show_error)
             self.ec2_page.notice_raised.connect(self._notify)
+            self.ec2_page.target_requested.connect(self._show_ec2_target)
+            self.ec2_page.profile_name = self._profile_name
             self.pages.addWidget(self.ec2_page)
         else:
             self.pages.addWidget(self._placeholder("EC2"))
@@ -804,6 +841,7 @@ class MainWindow(QMainWindow):
             )
             self.rds_page.error_raised.connect(self._show_error)
             self.rds_page.notice_raised.connect(self._notify)
+            self.rds_page.profile_name = self._profile_name
             self.pages.addWidget(self.rds_page)
         else:
             self.pages.addWidget(self._placeholder("RDS"))
@@ -863,6 +901,17 @@ class MainWindow(QMainWindow):
             )
             self.s3_drives_page.error_raised.connect(self._show_error)
             self.pages.addWidget(self.s3_drives_page)
+        if (
+            self._winfsp_runtime is not None
+            and self.logs_page is not None
+            and self.s3_drives_page is not None
+        ):
+            diagnostic = self.logs_page.runtime_setup
+            mount = self.s3_drives_page.runtime_setup
+            diagnostic.status_changed.connect(mount.apply_shared_status)
+            mount.status_changed.connect(diagnostic.apply_shared_status)
+            diagnostic.installing_changed.connect(mount.observe_installation)
+            mount.installing_changed.connect(diagnostic.observe_installation)
         body.addWidget(self.pages, 1)
         app_layout.addLayout(body, 1)
         root_layout.addWidget(app_shell, 1)
@@ -1066,26 +1115,43 @@ class MainWindow(QMainWindow):
             lambda route: self.pages.setCurrentIndex(routes[route])
         )
         self.dashboard_page.error_raised.connect(self._show_error)
+        self.dashboard_page.add_profile_requested.connect(self._new_profile)
         return self.dashboard_page
 
     def _load_dashboard_recent(self) -> None:
         self.dashboard_page.refresh()
 
-    def reload_profiles(self, selected_id: int | None = None) -> None:
-        self._runner.submit(
-            self._profiles.list,
-            lambda value: self._profiles_loaded(value, selected_id),
-            self._show_error,
-        )
+    def reload_profiles(
+        self,
+        selected_id: int | None = None,
+        *,
+        on_finished: Callable[[], None] | None = None,
+    ) -> None:
+        def loaded(profiles: list[ProfileSummary]) -> None:
+            self._profiles_loaded(profiles, selected_id)
+            if on_finished is not None:
+                on_finished()
+
+        def failed(error: ApplicationError) -> None:
+            if on_finished is not None:
+                on_finished()
+            self._show_error(error)
+
+        self._runner.submit(self._profiles.list, loaded, failed)
 
     def _profiles_loaded(self, value: Any, selected_id: int | None) -> None:
         profiles = list(value)
         self._profile_summaries = profiles
+        self.dashboard_page.set_profiles_available(bool(profiles))
         selected = next(
-            (item for item in profiles if item.id == selected_id),
+            (item for item in profiles if item.id == self._active_profile_id),
             next((item for item in profiles if item.is_default), None),
         )
-        self.profile_dialog.set_profiles(profiles, selected.id if selected else None)
+        self.profile_dialog.set_profiles(
+            profiles, selected_id or (selected.id if selected else None)
+        )
+        if self._switching_profile:
+            return
         if self.s3_drives_page is not None:
             self.s3_drives_page.set_profile(selected.id if selected else None)
         if selected is None:
@@ -1109,6 +1175,8 @@ class MainWindow(QMainWindow):
 
     def _local_status_loaded(self, value: Any) -> None:
         status = value
+        if self._switching_profile or status.profile.id != self._active_profile_id:
+            return
         self._apply_header(build_authentication_header(status))
         self._runner.submit(
             lambda: self._authentication.validate(status.profile.id),
@@ -1118,6 +1186,8 @@ class MainWindow(QMainWindow):
 
     def _validated(self, value: Any) -> None:
         status = value
+        if self._switching_profile or status.profile.id != self._active_profile_id:
+            return
         self._apply_header(build_authentication_header(status))
         if status.reusable:
             self._refresh_feature_data(status.profile.id)
@@ -1126,18 +1196,44 @@ class MainWindow(QMainWindow):
         self.profile_dialog.set_profiles(self._profile_summaries, self._active_profile_id)
         self.profile_dialog.open()
 
+    def _new_profile(self) -> None:
+        self.open_profiles()
+        self.profile_dialog.new_profile()
+
+    def _set_saving_profile(self, saving: bool) -> None:
+        self._saving_profile = saving
+        button = self.profile_dialog.save_button
+        button.setEnabled(not saving)
+        button.setText("저장 중…" if saving else "저장")
+        button.setToolTip(button.text())
+        button.setAccessibleName(button.text())
+
     def save_profile(self, request: SaveProfileRequest) -> None:
+        if self._saving_profile or self._switching_profile:
+            return
+
         def operation() -> ProfileSummary:
             if request.profile_id is not None:
                 return self._profiles.update(request)
             return self._profiles.create(request)
 
-        self._runner.submit(operation, self._profile_saved, self._show_error)
+        def failed(error: ApplicationError) -> None:
+            self._set_saving_profile(False)
+            self._show_error(error)
 
-    def _profile_saved(self, value: Any) -> None:
-        profile = value
-        self._notify("프로필을 저장했습니다.")
-        self.reload_profiles(profile.id)
+        self._set_saving_profile(True)
+        self._runner.submit(operation, self._profile_saved, failed)
+
+    def _profile_saved(self, profile: ProfileSummary) -> None:
+        # Keep the saved ID in the editor even if the list reload fails.
+        profiles = {item.id: item for item in self._profile_summaries}
+        profiles[profile.id] = profile
+        self._profile_summaries = list(profiles.values())
+        self.profile_dialog.set_profiles(self._profile_summaries, profile.id)
+        self.dashboard_page.set_profiles_available(True)
+        self._rebuild_profile_menu()
+        self._notify("프로필을 저장했습니다. 이 프로필로 연결을 눌러 인증을 완료하세요.")
+        self.reload_profiles(profile.id, on_finished=lambda: self._set_saving_profile(False))
 
     def clone_profile(self, profile_id: int) -> None:
         source = next((item for item in self._profile_summaries if item.id == profile_id), None)
@@ -1193,20 +1289,58 @@ class MainWindow(QMainWindow):
         selected_id = None if profile_id == self._active_profile_id else self._active_profile_id
         self.reload_profiles(selected_id)
 
-    def connect_profile(self, profile_id: int) -> None:
-        self.dashboard_page.set_profile(None)
-        self._apply_header(
-            checking_authentication_header(
-                next(item for item in self._profile_summaries if item.id == profile_id)
-            )
-        )
+    def connect_profile(self, profile_id: int, after: Callable[[], None] | None = None) -> None:
+        if self._switching_profile or self._saving_profile or self._closing:
+            return
+        if not self._confirm_profile_switch(profile_id):
+            return
+        self._after_profile_switch = after
+        self._set_switching_profile(True)
         self._runner.submit(
-            lambda: self._profiles.use(profile_id),
-            lambda profile: self._profile_selected(profile),
-            self._show_error,
+            lambda: self._authentication.validate(profile_id),
+            self._connected_identity_validated,
+            self._profile_switch_failed,
         )
 
-    def _profile_selected(self, value: Any) -> None:
+    def _confirm_profile_switch(self, profile_id: int) -> bool:
+        if profile_id == self._active_profile_id:
+            return True
+        has_files = self.s3_page is not None and self.s3_page.has_pending_work
+        has_mount_edits = self.s3_drives_page is not None and self.s3_drives_page.has_unsaved_edits
+        if not (has_files or has_mount_edits):
+            return True
+        parent = self.profile_dialog if self.profile_dialog.isVisible() else self
+        result = QMessageBox.question(
+            parent,
+            "AWS 프로필 전환",
+            "프로필을 바꾸면 진행 중인 S3 전송을 취소하고 "
+            "대기열과 마운트의 미저장 입력을 비웁니다. 계속할까요?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        return result == QMessageBox.StandardButton.Yes
+
+    def _set_switching_profile(self, switching: bool) -> None:
+        self._switching_profile = switching
+        self.pages.setEnabled(not switching)
+        self.profile_button.setEnabled(not switching)
+        self.profile_dialog.setEnabled(not switching)
+        self.refresh_action.setEnabled(not switching and self._active_profile_id is not None)
+
+    def _profile_switch_failed(self, error: ApplicationError | None) -> None:
+        self._after_profile_switch = None
+        self._set_switching_profile(False)
+        if error is not None:
+            self._show_error(error)
+
+    def _commit_profile(self, status: AuthenticationStatus) -> None:
+        self._runner.submit(
+            lambda: self._profiles.use(status.profile.id),
+            lambda profile: self._profile_selected(profile, status),
+            self._profile_switch_failed,
+        )
+
+    def _profile_selected(self, value: Any, status: AuthenticationStatus) -> None:
         profile = value
         self.dashboard_page.set_profile(profile.id)
         self._active_profile_id = profile.id
@@ -1217,24 +1351,26 @@ class MainWindow(QMainWindow):
         ]
         self.profile_dialog.set_profiles(self._profile_summaries, profile.id)
         self._rebuild_profile_menu()
-        self._apply_header(checking_authentication_header(profile))
-        self._runner.submit(
-            lambda: self._authentication.validate(profile.id),
-            self._connected_identity_validated,
-            self._show_error,
-        )
+        self._apply_header(build_authentication_header(status))
+        self._refresh_feature_data(profile.id)
+        self._set_switching_profile(False)
+        self._notify("프로필 연결을 확인했습니다.")
+        self._recover_rds_cleanup(profile.id)
+        after, self._after_profile_switch = self._after_profile_switch, None
+        if after is not None:
+            after()
 
     def _connected_identity_validated(self, value: Any) -> None:
         status = value
-        self._apply_header(build_authentication_header(status))
         if not status.reusable:
-            self._start_refresh(status.profile.id, self._refresh_completed)
+            self._start_refresh(
+                status.profile.id, self._commit_profile, self._profile_switch_failed
+            )
         else:
-            self._refresh_feature_data(status.profile.id)
-            self._notify("프로필 연결을 확인했습니다.")
+            self._commit_profile(status)
 
     def refresh_token(self) -> None:
-        if self._active_profile_id is not None:
+        if self._active_profile_id is not None and not self._switching_profile:
             self._start_refresh(
                 self._active_profile_id,
                 self._refresh_completed,
@@ -1245,60 +1381,100 @@ class MainWindow(QMainWindow):
         self,
         profile_id: int,
         on_completed: Callable[[AuthenticationStatus], None],
+        on_failed: Callable[[ApplicationError | None], None] | None = None,
         *,
         discard_cached_session: bool = False,
     ) -> None:
+        def failed(error: ApplicationError | None) -> None:
+            self.refresh_action.setEnabled(not self._switching_profile)
+            if on_failed is not None:
+                on_failed(error)
+            elif error is not None:
+                self._show_error(error)
+
         self.refresh_action.setEnabled(False)
         self._runner.submit(
             lambda: self._operations.start_refresh(
                 profile_id,
                 discard_cached_session=discard_cached_session,
             ),
-            lambda result: self._refresh_started(result, on_completed),
-            self._show_error,
+            lambda result: self._refresh_started(result, on_completed, failed),
+            failed,
         )
 
     def _refresh_started(
         self,
         value: Any,
         on_completed: Callable[[AuthenticationStatus], None],
+        on_failed: Callable[[ApplicationError | None], None],
     ) -> None:
         result = value
         if result.state is OperationState.SUCCEEDED and result.value is not None:
-            self.refresh_action.setEnabled(True)
+            self.refresh_action.setEnabled(not self._switching_profile)
             on_completed(result.value)
             return
         if result.state is not OperationState.MFA_REQUIRED or result.challenge is None:
-            self.refresh_action.setEnabled(True)
-            if result.error is not None:
-                self._show_error(result.error)
+            on_failed(result.error)
             return
         code = self._mfa_code_provider(self, result.challenge.device_arn)
         self._runner.submit(
             lambda: self._operations.resume(result.operation_id, code),
-            lambda resumed: self._refresh_resumed(resumed, on_completed),
-            self._show_error,
+            lambda resumed: self._refresh_resumed(resumed, on_completed, on_failed),
+            on_failed,
         )
 
     def _refresh_resumed(
         self,
         value: Any,
         on_completed: Callable[[AuthenticationStatus], None],
+        on_failed: Callable[[ApplicationError | None], None],
     ) -> None:
         result: OperationResult[AuthenticationStatus] = value
-        self.refresh_action.setEnabled(True)
+        self.refresh_action.setEnabled(not self._switching_profile)
         if result.state is OperationState.SUCCEEDED and result.value is not None:
             on_completed(result.value)
         elif result.state is OperationState.CANCELLED:
+            on_failed(None)
             self._notify("MFA 인증을 취소했습니다.")
-        elif result.error is not None:
-            self._show_error(result.error)
+        else:
+            on_failed(result.error)
 
     def _refresh_completed(self, status: AuthenticationStatus) -> None:
+        if self._switching_profile or status.profile.id != self._active_profile_id:
+            return
         self._apply_header(build_authentication_header(status))
         self.feature_data_revision += 1
         self._refresh_feature_data(status.profile.id)
         self._notify("토큰을 재발급했습니다.")
+        self._recover_rds_cleanup(status.profile.id)
+
+    def _recover_rds_cleanup(self, profile_id: int | None = None) -> None:
+        tunnels = self._rds_tunnels
+        if tunnels is not None:
+            self._runner.submit(
+                lambda: tunnels.recover_pending_cleanup(profile_id),
+                lambda _value: None,
+                self._show_error,
+            )
+
+    def _profile_name(self, profile_id: int) -> str:
+        return next(
+            (profile.name for profile in self._profile_summaries if profile.id == profile_id),
+            f"프로필 #{profile_id}",
+        )
+
+    def _show_ec2_target(self, profile_id: int, region: str, instance_id: str) -> None:
+        def show() -> None:
+            if self.ec2_page is not None:
+                self.pages.setCurrentIndex(PAGE_EC2)
+                self.ec2_page.show_target(region, instance_id)
+
+        if profile_id == self._active_profile_id:
+            show()
+        elif any(profile.id == profile_id for profile in self._profile_summaries):
+            self.connect_profile(profile_id, show)
+        else:
+            self._notify("이 연결에 사용한 AWS 프로필을 찾을 수 없습니다.")
 
     def _refresh_feature_data(self, profile_id: int | None) -> None:
         self.dashboard_page.set_profile(profile_id)
@@ -1345,6 +1521,8 @@ class MainWindow(QMainWindow):
                 retryable=error.retryable,
                 masked_detail=error.technical_cause,
             )
+        if self._closing:
+            return
         self.refresh_action.setEnabled(self._active_profile_id is not None)
         if self.last_error.presentation is GuiErrorPresentation.FIELD:
             self._show_field_error(self.last_error)
@@ -1374,6 +1552,15 @@ class MainWindow(QMainWindow):
             self,
         )
         dialog.setObjectName("application_error_dialog")
+        if self.logs_page is not None:
+            logs_page = self.logs_page
+            details = dialog.addButton("관련 작업 기록", QMessageBox.ButtonRole.ActionRole)
+
+            def show_details() -> None:
+                self.pages.setCurrentIndex(PAGE_ACTIVITY)
+                logs_page.show_related(view_model.correlation_id)
+
+            details.clicked.connect(show_details)
         dialog.setModal(True)
         dialog.open()
         self.error_dialog = dialog
@@ -1433,6 +1620,12 @@ class MainWindow(QMainWindow):
 
     def _activity_recorded(self) -> None:
         self.activity_log_error_code = None
+        if (
+            self.logs_page is not None
+            and self.pages.currentIndex() == PAGE_ACTIVITY
+            and not self._closing
+        ):
+            self.logs_page.refresh()
 
     def _activity_record_failed(self, error: ApplicationError) -> None:
         # Logging must never take down or recursively notify the GUI.
@@ -1442,40 +1635,93 @@ class MainWindow(QMainWindow):
         if self._allow_close:
             event.accept()
             return
-        if self._closing:
-            event.ignore()
-            return
         event.ignore()
-        if self._tray is not None:
-            self.hide()
-            return
-        self.request_quit()
+        self._confirm_close()
 
-    def _show_from_tray(self) -> None:
-        self.showNormal()
-        self.raise_()
-        self.activateWindow()
+    def _confirm_close(self) -> None:
+        if self._closing:
+            return
+        if self._close_confirmation is not None:
+            self._close_confirmation.activateWindow()
+            return
+
+        dialog = QMessageBox(self)
+        dialog.setObjectName("close_confirmation_dialog")
+        dialog.setWindowTitle("프로그램 종료")
+        dialog.setIcon(QMessageBox.Icon.Question)
+        dialog.setText("프로그램을 종료할까요?")
+        summary = (
+            "완전 종료하면 앱이 관리하는 RDS 터널과 S3 작업을 정리합니다. "
+            "외부 EC2 터미널은 계속 실행됩니다."
+        )
+        minimize = None
+        if self._tray is not None:
+            summary += "\n트레이로 최소화하면 연결과 작업이 계속됩니다."
+            minimize = dialog.addButton("트레이로 최소화", QMessageBox.ButtonRole.ActionRole)
+        dialog.setInformativeText(summary)
+        quit_button = dialog.addButton("완전 종료", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = dialog.addButton(QMessageBox.StandardButton.Cancel)
+        cancel.setText("취소")
+        dialog.setDefaultButton(cancel)
+        dialog.setEscapeButton(cancel)
+
+        def apply_choice(_result: int) -> None:
+            chosen = dialog.clickedButton()
+            self._close_confirmation = None
+            dialog.deleteLater()
+            if chosen is quit_button:
+                self.request_quit()
+            elif minimize is not None and chosen is minimize:
+                self.hide()
+
+        self._close_confirmation = dialog
+        dialog.finished.connect(apply_choice)
+        dialog.open()
+
+    def show_main_window(self) -> None:
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        active_window = self._close_confirmation or self
+        active_window.raise_()
+        active_window.activateWindow()
 
     def request_quit(self) -> None:
+        if self._closing:
+            return
         if any(
             page is not None and hasattr(page, "runtime_setup") and page.runtime_setup._busy
             for page in (self.s3_drives_page, self.logs_page)
         ):
+            self.show_main_window()
             self._notify("WinFsp 설치를 관측 중입니다. 설치 완료 후 완전 종료해 주세요.")
             return
-        if self._closing:
-            return
         self._closing = True
+        progress = QProgressDialog("연결 정리 중…", "", 0, 0, self)
+        progress.setWindowTitle("프로그램 종료")
+        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+        progress.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+        progress.setCancelButton(None)
+        progress.setAutoClose(False)
+        progress.show()
+
+        def close_after_shutdown() -> None:
+            progress.close()
+            progress.deleteLater()
+            self.close()
+            self.shutdown_finished.emit()
 
         def finish() -> None:
             self._allow_close = True
             if self._tray is not None:
                 self._tray.hide()
-            QTimer.singleShot(0, self.close)
+            QTimer.singleShot(0, close_after_shutdown)
 
         def failed(error: ApplicationError) -> None:
             self._closing = False
-            self._show_from_tray()
+            progress.close()
+            progress.deleteLater()
+            self.show_main_window()
             self._show_error(error)
 
         def stop_tunnels() -> None:

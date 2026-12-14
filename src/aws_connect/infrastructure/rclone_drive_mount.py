@@ -308,16 +308,17 @@ class RcloneDriveMount:
     def status(self, drive: S3Drive) -> DriveStatus:
         mount = self._mounts.get(drive.require_id())
         if mount is None:
+            pending_uploads = False
             try:
                 root = self._root(drive)
                 if root.exists():
                     with self._lease(root):
-                        pass
+                        pending_uploads = cache_is_dirty(root)
             except ApplicationError as error:
                 return DriveStatus(drive, DriveState.ERROR, error.message_code)
             # Recoverable cache is not a live connection. Editing/deletion still
             # uses assert_editable; reconnect reuses the original cache binding.
-            return DriveStatus(drive, DriveState.DISCONNECTED)
+            return DriveStatus(drive, DriveState.DISCONNECTED, pending_uploads=pending_uploads)
         if mount.state in (DriveState.CONNECTING, DriveState.DISCONNECTING):
             return DriveStatus(drive, mount.state)
         if not mount.lock.acquire(blocking=False):

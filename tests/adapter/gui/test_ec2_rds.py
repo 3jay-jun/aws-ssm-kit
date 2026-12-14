@@ -6,10 +6,22 @@ from dataclasses import replace
 from typing import Any
 from unittest.mock import Mock
 
+import pytest
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtTest import QSignalSpy
-from PySide6.QtWidgets import QApplication, QFrame, QHeaderView, QLabel, QMenu, QPushButton, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHeaderView,
+    QLabel,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QSystemTrayIcon,
+    QWidget,
+)
 
 from aws_connect.application.ec2_service import Ec2Target, ExternalSessionHandle
 from aws_connect.application.operations import OperationResult, OperationState
@@ -104,7 +116,8 @@ class FakeEc2:
 
     def reap_external_sessions(self):
         self.reap_calls += 1
-        return self.reaped
+        handles, self.reaped = self.reaped, []
+        return handles
 
     def set_favorite(self, instance_id, favorite, selector=None, *, region=None):
         self.favorite_calls.append((instance_id, favorite, selector, region))
@@ -376,6 +389,88 @@ def test_ec2_timer_reaps_all_profiles_but_displays_only_current_profile() -> Non
     assert ec2.reap_calls == 1
     assert page.session_state.text() == "인스턴스를 선택하세요."
     assert errors == []
+    dialog = page.findChild(QMessageBox, "ec2_session_ended_dialog")
+    assert dialog is not None and dialog.isVisible()
+    assert "i-prior" in dialog.text()
+    assert "프로필 #1" in dialog.text()
+    assert prior_failure.technical_cause not in dialog.text()
+
+
+def test_ec2_ended_alert_stays_until_acknowledged_and_is_not_repeated() -> None:
+    app = _app()
+    ec2 = FakeEc2()
+    page = Ec2Page(ec2, ImmediateRunner())  # type: ignore[arg-type]
+    page.set_profile(1)
+    page.hide()  # Monitoring also works while another page is selected.
+    ended = ExternalSessionHandle(
+        "ended", 7001, "session-ended", "i-ended", 1, OperationState.SUCCEEDED, 0
+    )
+    ec2.reaped = [ended, replace(ended, operation_id="other", instance_id="i-other")]
+    page._poll_timer.start()
+    page.refresh_session_states()
+    app.processEvents()
+
+    dialogs = page.findChildren(QMessageBox, "ec2_session_ended_dialog")
+    assert len(dialogs) == 1
+    dialog = dialogs[0]
+    assert dialog.isVisible() and dialog.isModal()
+    assert "연결이 종료되었습니다" in dialog.text()
+    assert "i-ended" in dialog.text() and "i-other" in dialog.text()
+    assert "다시 열어" in dialog.text()
+    assert "유휴" not in dialog.text()
+    assert not page._poll_timer.isActive()
+    page.refresh_session_states()
+    assert page.findChildren(QMessageBox, "ec2_session_ended_dialog") == dialogs
+    dialog.button(QMessageBox.StandardButton.Ok).click()
+    assert not dialog.isVisible()
+
+
+def test_ec2_running_session_does_not_alert_and_poll_does_not_overlap() -> None:
+    _app()
+    ec2 = FakeEc2()
+    runner = QueuedRunner()
+    page = Ec2Page(ec2, runner)  # type: ignore[arg-type]
+    ec2.reaped = [ec2.connect_external("i-running", 1)]
+    page._poll_timer.start()
+    page.refresh_session_states()
+    page.refresh_session_states()
+    assert len(runner.pending) == 1
+    operation, success, _error = runner.pending.pop()
+    success(operation())
+    assert page.findChild(QMessageBox, "ec2_session_ended_dialog") is None
+    assert page._poll_timer.isActive()
+    page.refresh_session_states()
+    assert len(runner.pending) == 1
+    _operation, _success, error = runner.pending.pop()
+    error(ConfigurationError("profile.not_found", "test"))
+    page.refresh_session_states()
+    assert len(runner.pending) == 1
+
+
+def test_ec2_cleanup_warning_is_preserved_in_ended_alert() -> None:
+    _app()
+    ec2 = FakeEc2()
+    page = Ec2Page(ec2, ImmediateRunner())  # type: ignore[arg-type]
+    warning = PluginExecutionError("session.end.failed", "private diagnostic")
+    ec2.reaped = [
+        ExternalSessionHandle(
+            "ended",
+            7001,
+            "session-ended",
+            "i-ended",
+            1,
+            OperationState.SUCCEEDED,
+            0,
+            warning=warning,
+        )
+    ]
+    page.refresh_session_states()
+    dialog = page.findChild(QMessageBox, "ec2_session_ended_dialog")
+    assert dialog is not None
+    from aws_connect.presentation.gui.errors import map_error
+
+    assert map_error(warning).message in dialog.text()
+    assert warning.technical_cause not in dialog.text()
 
 
 def test_rds_crud_start_stop_and_dashboard_projection_share_application_dtos() -> None:
@@ -544,6 +639,41 @@ def test_rds_connection_does_not_start_when_current_values_fail_to_save() -> Non
 
     assert not tunnels.start_calls
     assert errors[0].message_code == "tunnel.save_failed"
+
+
+@pytest.mark.parametrize("return_to_original", [False, True])
+def test_rds_automatic_save_does_not_start_after_profile_switch(return_to_original: bool) -> None:
+    _app()
+    saved = FakeSavedSessions()
+    original_session = saved.item
+    other_session = replace(saved.item, id=4, profile_id=2, name="운영 DB")
+    saved.list = lambda profile: [saved.item if profile == 1 else other_session]
+    tunnels = FakeTunnels(saved)
+    immediate = ImmediateRunner()
+    page = RdsPage(saved, tunnels, FakeEc2(), immediate, lambda *_: None, lambda *_: True)
+    page.set_profile(1)
+    page.session_list.setCurrentRow(0)
+    page.host.setText("edited.example.internal")
+    delayed = QueuedRunner()
+    page._runner = delayed
+    page.connection_button.click()
+    operation, completed, _failed = delayed.pending.pop()
+
+    page._runner = immediate
+    page.set_profile(2)
+    if return_to_original:
+        page.set_profile(1)
+    page.session_list.setCurrentRow(0)
+    completed(operation())
+
+    selected = original_session if return_to_original else other_session
+    assert saved.saved[-1].profile == 1
+    assert saved.saved[-1].host == "edited.example.internal"
+    assert page._selected_id == selected.require_id()
+    assert page.editor_title.text() == selected.name
+    assert page._saved == {selected.require_id(): selected}
+    assert page.connection_button.isEnabled()
+    assert not tunnels.start_calls
 
 
 def test_rds_mockup_split_cards_and_actions_are_single_row() -> None:
@@ -766,8 +896,9 @@ def test_rds_clone_dialog_cancel_has_no_side_effect() -> None:
     assert saved.cloned == []
 
 
-def test_main_window_close_cleans_gui_tunnels_and_feature_pages_fit_1024x720() -> None:
+def test_main_window_close_cleans_gui_tunnels_and_feature_pages_fit_1024x720(monkeypatch) -> None:
     app = _app()
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: True)
     ec2 = FakeEc2()
     saved = FakeSavedSessions()
     tunnels = FakeTunnels(saved)
@@ -814,17 +945,60 @@ def test_main_window_close_cleans_gui_tunnels_and_feature_pages_fit_1024x720() -
     window.rds_page.stop_operation("rds-operation")
     assert tunnels.stop_calls == ["rds-operation"]
 
-    window._tray = Mock()
     window.close()
-    app.processEvents()
+    dialog = window.findChild(QMessageBox, "close_confirmation_dialog")
+    assert dialog is not None
+    dialog.button(QMessageBox.StandardButton.Cancel).click()
+    assert window.isVisible()
+    assert tunnels.stop_all_calls == 0
+
+    window.close()
+    dialog = window._close_confirmation
+    assert dialog is not None
+    next(button for button in dialog.buttons() if button.text() == "트레이로 최소화").click()
 
     assert tunnels.stop_all_calls == 0
     assert window.isHidden()
-    window.request_quit()
+    assert window._tray is not None
+    menu = window._tray.contextMenu()
+    assert menu is not None
+    next(action for action in menu.actions() if action.text() == "완전 종료").trigger()
+    dialog = window._close_confirmation
+    assert dialog is not None and dialog.isVisible()
+    finished = QSignalSpy(window.shutdown_finished)
+    next(button for button in dialog.buttons() if button.text() == "완전 종료").click()
     app.processEvents()
 
     assert tunnels.stop_all_calls == 1
+    assert finished.count() == 1
     assert window.isHidden()
+
+
+def test_full_exit_continues_after_rds_cleanup_failure() -> None:
+    app = _app()
+    failure = PluginExecutionError("session.end.failed", "test network failure")
+    tunnels = Mock()
+    tunnels.stop_all.side_effect = failure
+    window = MainWindow(
+        Mock(),
+        Mock(),
+        Mock(),
+        Mock(),
+        Mock(),
+        tunnels,
+        connection_lifecycle=Mock(),
+        task_runner=ImmediateRunner(),
+        auto_start=False,
+    )
+    window.show()
+    finished = QSignalSpy(window.shutdown_finished)
+
+    window.request_quit()
+    app.processEvents()
+
+    tunnels.stop_all.assert_called_once_with()
+    assert finished.count() == 1 and window.isHidden()
+    assert window.error_dialog is None
 
 
 def test_rds_endpoint_catalog_selects_host_and_port_without_expanding_editor() -> None:
@@ -1001,7 +1175,7 @@ def test_ec2_favorites_selection_and_history_combine_without_cross_profile_state
     assert "web-dev" in page.session_state.text()
     page.filter.setText("10.0.0.20")
     assert page.table.rowCount() == 0
-    assert page.session_state.text() == "인스턴스를 선택하세요."
+    assert "검색 조건에 맞는 인스턴스가 없습니다" in page.session_state.text()
     page.filter.clear()
     page.status.setCurrentIndex(2)
     assert page.table.rowCount() == 0
@@ -1196,6 +1370,39 @@ def test_rds_duration_default_restore_dirty_expiry_and_reconnect() -> None:
     page.new_session(confirm_discard=False)
     assert page.session_duration.currentData() == 12
     page.close()
+
+
+def test_rds_discards_stale_sessions_endpoints_and_relays_after_profile_switch() -> None:
+    _app()
+    saved, runner, targets = FakeSavedSessions(), QueuedRunner(), FakeEc2().targets
+    sessions, ec2, endpoints = Mock(), Mock(), Mock()
+    sessions.list.side_effect = lambda profile: [
+        replace(saved.item, profile_id=profile, name="운영 DB" if profile == 2 else "개발 DB")
+    ]
+    ec2.list_targets.side_effect = lambda profile: [targets[profile - 1]]
+    endpoints.list.side_effect = lambda profile: [
+        RdsEndpoint(str(profile), f"{profile}.invalid", 5432, "postgres")
+    ]
+    page = RdsPage(
+        sessions,
+        FakeTunnels(saved),
+        ec2,
+        runner,
+        lambda _parent, _arn: None,
+        lambda _parent, _id: True,
+        endpoints=endpoints,
+    )
+    page.set_profile(1)
+    previous = runner.pending.copy()
+    runner.pending.clear()
+    page.set_profile(2)
+    current = runner.pending.copy()
+    for operation, loaded, _ in current + previous:
+        loaded(operation())
+
+    assert page._saved[saved.item.require_id()].name == "운영 DB"
+    assert page.relay.currentData() == targets[1].instance_id
+    assert page.host_catalog.itemData(0).host == "2.invalid"
 
 
 def test_rds_poll_keeps_other_profile_tunnels_expiring_and_serializes_refresh() -> None:

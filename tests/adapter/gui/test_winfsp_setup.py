@@ -38,3 +38,24 @@ def test_repair_requires_confirmation_and_reboot_disables_install(qt_application
     service.install.assert_called_once_with(confirm_replace=True)
     assert "재부팅" in widget.label.text()
     assert not widget.install_button.isEnabled()
+
+
+def test_install_readiness_updates_the_other_screen(qt_application, monkeypatch):
+    service = Mock()
+    missing = WinFspStatus(RuntimeState.MISSING)
+    ready = WinFspStatus(RuntimeState.READY, "2.1")
+    service.inspect.return_value = missing
+    service.install.return_value = InstallResult("installed", ready, 0)
+    source = WinFspSetupWidget(service, ImmediateTaskRunner())
+    target = WinFspSetupWidget(service, ImmediateTaskRunner())
+    source.status_changed.connect(target.apply_shared_status)
+    source.installing_changed.connect(target.observe_installation)
+    observed = []
+    target.readiness_changed.connect(observed.append)
+    source.refresh()
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+
+    source.install_button.click()
+
+    assert observed[-1] is True
+    assert not target.install_button.isEnabled()

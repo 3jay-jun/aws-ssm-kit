@@ -80,3 +80,4 @@ class DriveStatus:
     drive: S3Drive
     state: DriveState
     message_code: str = ""
+    pending_uploads: bool = False

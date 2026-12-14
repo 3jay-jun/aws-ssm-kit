@@ -1,0 +1,31 @@
+# User review improvements
+
+- Scope follows the accepted 16-item review. Prioritize profile identity, RDS stale results and cleanup, then S3 authentication refresh. Follow with onboarding, connection and transfer controls, diagnostics, and status copy.
+- Reuse the GUI authentication coordinator, request generations, owned SSM lifecycle, settings store, WinFsp widget, and managed logs. Persist only RDS cleanup identifiers; never persist session credentials or raw diagnostics for this workflow.
+- Acceptance covers cancelled profile switches, out-of-order responses, bounded exit and restart recovery, S3 work remaining intact on token refresh, and the 12 remaining visible improvements. Exercise with offline fakes and existing tests.
+
+## Implementation
+
+- 1–4. Commit a profile switch after successful authentication, discard stale RDS list/relay/endpoint responses, record and retry owned RDS session cleanup across restarts, and preserve S3 work on same-profile authentication updates. Local background Session Manager processes are bound to an existing Windows job object implementation. An AWS response remains necessary to confirm remote termination.
+- 5–9. Add the first-profile entry point and save feedback, distinguish EC2 empty results, display active RDS tunnels and expiry across profiles, and navigate from ended EC2 sessions to the selected target.
+- 10–13. Synchronize WinFsp readiness, expose masked diagnostics export and related log search, confirm a profile switch that affects pending S3 work, and expose download cancellation.
+- 14–16. Expose optional MFA device configuration, show shutdown impact and progress, and display disconnected mount cache information.
+- Migration 14 applies at normal startup and stores only the RDS session identity and ownership needed for recovery in the existing private SQLite database. Startup or reauthentication makes AWS calls only for eligible records with reusable credentials.
+
+## Verification
+
+- `.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider` → 738 passed, 1 skipped, 86.22% coverage. `.venv/Scripts/python.exe tools/verify_critical_coverage.py coverage.xml` → all five critical files passed.
+- After adding the shutdown-failure and WinFsp synchronization tests, `.venv/Scripts/python.exe -m pytest tests/adapter/gui/test_ec2_rds.py tests/adapter/gui/test_winfsp_setup.py tests/adapter/gui/test_shell.py tests/adapter/gui/test_s3.py tests/unit/application/test_rds_tunnel_service.py tests/integration/infrastructure/test_sqlite_profile_store.py --no-cov -q -p no:cacheprovider` → 128 passed.
+- A Windows process smoke check verified that the background child handle was signaled and its local port could be rebound after forcibly closing its owner. The test used a local socket and no AWS resources.
+- `./scripts/verify-docs.ps1`, Ruff, mypy, `tools/architecture_check.py`, Bandit, scoped `git diff --check`, and `graft build` passed. `./scripts/check.ps1` stops at the lint-imports uv launcher because its script path cannot be canonicalized. `.venv/Scripts/python.exe -c 'from importlinter.cli import lint_imports; lint_imports()'` verified both import contracts directly.
+- Next step for distribution is to rebuild the Windows Setup and Portable ZIP. An approved non-production AWS profile is needed to verify actual remote termination and restart reconciliation.
+
+## 2026-12-14 re-review follow-up
+
+- Item 2. A profile switch invalidates the pending RDS save-and-start action. The original save can finish, but it cannot change the new editor or start a tunnel after switching, including a switch back to the original profile.
+- Item 6. The saved profile ID reaches the editor as soon as saving succeeds. The Save action stays disabled until the list refresh settles. A failed refresh keeps the saved ID so a later save updates the existing profile.
+- `.venv/Scripts/python.exe -m pytest tests/adapter/gui/test_ec2_rds.py tests/adapter/gui/test_shell.py --no-cov -q -p no:cacheprovider` → 70 passed. Ruff lint/format, scoped mypy and `git diff --check` passed. The follow-up changes are limited to GUI callback and button state. Existing Windows distribution rebuild remains the next delivery step.
+
+## Pre-push verification
+
+- `.venv/Scripts/python.exe -m pytest --no-cov -q -p no:cacheprovider` → 744 passed, 1 skipped. `detect-secrets scan` flagged no staged feature files, and `git diff --cached --check` passed.

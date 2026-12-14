@@ -118,6 +118,11 @@
 - S3 GUI rejects stale listing/catalog/preflight results after navigation/profile changes. Queue
   mutation is blocked during preflight/transfer, and shutdown prevents a late preflight from uploading.
 
+## RDS shutdown and recovery
+
+- Full GUI exit stops app-owned local RDS processes, checks their local ports, and attempts every owned SSM session. Windows jobs close owned background processes when the app exits. External EC2 terminals retain their individual ownership.
+- TerminateSession uses bounded SDK timeouts and a retry for transient failures. The GUI records RDS cleanup errors and completes exit. The private SQLite store holds profile identity, region, and the session ID until termination is confirmed. On launch and authentication, cleanup checks the original profile identity and retries with reusable credentials. Remote completion requires a response from AWS.
+
 ## SQLite execution history (2026-09-18)
 
 - `execution_logs` is the primary GUI history source; file parsing is only a legacy compatibility API, not the production data source. Existing files are not imported or used to infer successful operations.

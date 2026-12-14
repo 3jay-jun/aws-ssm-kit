@@ -96,6 +96,10 @@ class LogsSettingsPage(QWidget):
         self.open_button.setObjectName("logs_open_folder")
         self.open_button.clicked.connect(self.open_log_folder)
         page_head.addWidget(self.open_button, alignment=Qt.AlignmentFlag.AlignTop)
+        self.export_button = QPushButton("진단 ZIP 내보내기")
+        self.export_button.setObjectName("logs_export")
+        self.export_button.clicked.connect(self._choose_export_destination)
+        page_head.addWidget(self.export_button, alignment=Qt.AlignmentFlag.AlignTop)
         layout.addLayout(page_head)
         if self._runtime is not None:
             self.runtime_setup = WinFspSetupWidget(self._runtime, self._runner)
@@ -150,14 +154,6 @@ class LogsSettingsPage(QWidget):
         log_card.setProperty("role", "card")
         card_layout = QVBoxLayout(log_card)
         card_layout.setContentsMargins(12, 12, 12, 12)
-        card_actions = QHBoxLayout()
-        card_actions.addStretch()
-        self.export_button = QPushButton("진단 ZIP 내보내기")
-        self.export_button.setObjectName("logs_export")
-        self.export_button.clicked.connect(self._choose_export_destination)
-        card_actions.addWidget(self.export_button)
-        self.export_button.hide()
-        card_layout.addLayout(card_actions)
 
         self.entries = QTableWidget(0, 6)
         self.entries.setObjectName("managed_log_entries")
@@ -517,6 +513,26 @@ class LogsSettingsPage(QWidget):
         )
         if destination:
             self.export_diagnostics(Path(destination))
+
+    def show_related(self, correlation_id: str) -> None:
+        controls = (
+            self.period_filter,
+            self.level_filter,
+            self.feature_filter,
+            self.errors_only,
+            self.search,
+        )
+        previous = [control.blockSignals(True) for control in controls]
+        try:
+            self.period_filter.setCurrentText("전체")
+            self.level_filter.setCurrentIndex(0)
+            self.feature_filter.setCurrentIndex(0)
+            self.errors_only.setChecked(False)
+            self.search.setText(correlation_id)
+        finally:
+            for control, blocked in zip(controls, previous, strict=True):
+                control.blockSignals(blocked)
+        self.refresh()
 
     def export_diagnostics(self, destination: Path) -> None:
         self._runner.submit(

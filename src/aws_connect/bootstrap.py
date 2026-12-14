@@ -292,6 +292,7 @@ def build_application_services(data_directory: Path | None = None) -> Applicatio
         clock,
         managed_runner,
         activity_logs=local.activity_logs,
+        pending_cleanup=store,
     )
     operations = OperationCoordinator(authentication, clock)
     authenticated_operations = AuthenticatedOperationCoordinator(operations, clock)

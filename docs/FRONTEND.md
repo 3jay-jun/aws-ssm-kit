@@ -10,6 +10,10 @@ visual geometry, colors, spacing, icons, and state presentation.
 - Workers publish shared progress/state contracts and honor cancellation.
 - The central GUI error mapper owns dialogs, toasts, field errors, and recovery actions.
 - UI tests use fake services; business rules belong in Application tests.
+- EC2 external-session polling reuses the 2-second worker timer without overlapping requests.
+  Terminal snapshots across profiles open one asynchronous QMessageBox per poll, persistent until
+  acknowledged, with central error-mapper copy for errors/warnings and no raw causes. The existing
+  Application reaper owns one-time outcomes; running snapshots never trigger a disconnect alert.
 - The canonical visual-comparison viewport is 1424 × 894 with a full-window shell and no
   outer inset or global top header; the logo, profile selector, and navigation share a 220 px
   sidebar; 1024 × 720 is the no-overlap responsive gate with keyboard-accessible actions.

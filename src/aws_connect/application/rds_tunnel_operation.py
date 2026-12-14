@@ -104,6 +104,9 @@ class RdsTunnelOperationCoordinator:
     def stop_all(self, profile_id: int | None = None) -> list[TunnelHandle]:
         return self._tunnels.stop_all(profile_id)
 
+    def recover_pending_cleanup(self, profile_id: int | None = None) -> None:
+        self._tunnels.recover_pending_cleanup(profile_id)
+
 
 def _context(
     *,

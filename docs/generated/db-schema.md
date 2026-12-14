@@ -189,3 +189,16 @@ CREATE TABLE s3_drives (
 ALTER TABLE tunnel_sessions ADD COLUMN session_duration_hours INTEGER NOT NULL DEFAULT 12
         CHECK (session_duration_hours IN (1, 8, 12, 24));
 ```
+
+## Migration 14
+
+```sql
+CREATE TABLE pending_rds_cleanup (
+            profile_id INTEGER NOT NULL REFERENCES aws_profiles(id) ON DELETE CASCADE,
+            account_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            region TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            PRIMARY KEY (profile_id, region, session_id)
+        );
+```

@@ -180,14 +180,20 @@ def test_rds_uses_background_factory_and_keeps_managed_process_handle(tmp_path) 
 
 def test_background_plugin_has_no_console_or_inherited_stdio(monkeypatch) -> None:
     popen = Mock(return_value=FakeProcess())
+    job = Mock()
     monkeypatch.setattr(plugin_module.subprocess, "Popen", popen)
-    plugin_module._start_background_process(["plugin.exe", "test-argument"])
+    monkeypatch.setattr(plugin_module, "OwnedProcessJob", job)
+    process = plugin_module._start_background_process(["plugin.exe", "test-argument"])
     options = popen.call_args.kwargs
     assert options["shell"] is False
     assert options["stdin"] == options["stdout"] == options["stderr"] == subprocess.DEVNULL
     assert options["creationflags"] == (
         subprocess.CREATE_NO_WINDOW if plugin_module.os.name == "nt" else 0
     )
+    if plugin_module.os.name == "nt":
+        job.assert_called_once_with(popen.return_value.pid, error_code="plugin.start.failed")
+        process.kill()
+        job.return_value.close.assert_called_once_with()
 
 
 def test_external_terminal_argv_is_shell_free_and_contains_no_session_secrets() -> None:

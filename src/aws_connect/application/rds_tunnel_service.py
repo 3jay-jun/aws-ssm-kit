@@ -16,6 +16,8 @@ from aws_connect.application.ports import (
     Clock,
     LocalPortChecker,
     ManagedInstanceGateway,
+    PendingRdsCleanup,
+    PendingRdsCleanupStore,
     TunnelSessionStore,
 )
 from aws_connect.application.profile_service import ProfileService
@@ -29,6 +31,7 @@ from aws_connect.domain.aws_profile import AwsProfile, PlainCredentials
 from aws_connect.domain.errors import (
     ApplicationError,
     ConfigurationError,
+    PluginExecutionError,
     PortAlreadyInUseError,
     TargetNotConnectedError,
 )
@@ -78,6 +81,7 @@ class TunnelConnectionResult:
     handle: TunnelHandle
     plugin_exit_code: int | None
     error: ApplicationError | None = None
+    expires_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,7 +96,7 @@ class _ManagedTunnel:
     tunnel: TunnelSession
     target_instance_id: str
     process_id: int
-    session_id: str
+    cleanup: PendingRdsCleanup
     expires_at: datetime
 
 
@@ -218,6 +222,7 @@ class RdsTunnelService:
         clock: Clock,
         managed_runner: ManagedSsmSessionRunner | None = None,
         activity_logs: ActivityLogService | None = None,
+        pending_cleanup: PendingRdsCleanupStore | None = None,
     ) -> None:
         self._profiles = profiles
         self._sessions = sessions
@@ -229,6 +234,7 @@ class RdsTunnelService:
         self._clock = clock
         self._managed_runner = managed_runner
         self._activity_logs = activity_logs
+        self._pending_cleanup = pending_cleanup
         self._managed: dict[str, _ManagedTunnel] = {}
         # Poll, explicit stop and shutdown share ownership until cleanup completes.
         # Reentrant because expiry/shutdown reuse the public stop path (including history).
@@ -317,13 +323,29 @@ class RdsTunnelService:
             context=context,
         )
         connected_at = self._clock.now()
+        expires_at = connected_at + timedelta(hours=tunnel.session_duration_hours)
+        cleanup = PendingRdsCleanup(
+            profile.require_id(),
+            profile.account_id,
+            profile.user_id,
+            profile.region,
+            managed.session_id,
+        )
         with self._managed_lock:
+            if self._pending_cleanup is not None:
+                try:
+                    self._pending_cleanup.remember_rds_cleanup(cleanup)
+                except Exception as error:
+                    stopped = self._managed_runner.stop(managed.operation_id)
+                    if stopped.error is not None:
+                        error.add_note(stopped.error.message_code)
+                    raise
             self._managed[managed.operation_id] = _ManagedTunnel(
                 tunnel,
                 target,
                 managed.process_id,
-                managed.session_id,
-                connected_at + timedelta(hours=tunnel.session_duration_hours),
+                cleanup,
+                expires_at,
             )
         self._store.touch_tunnel(tunnel.require_id(), self._clock.now())
         record_success(
@@ -341,6 +363,7 @@ class RdsTunnelService:
             target,
             self._handle(tunnel, managed, TunnelOwner.GUI),
             None,
+            expires_at=expires_at,
         )
 
     def active_tunnels(self, profile_id: int | None = None) -> list[TunnelConnectionResult]:
@@ -368,7 +391,7 @@ class RdsTunnelService:
                     managed = ManagedSsmSession(
                         operation_id,
                         entry.process_id,
-                        entry.session_id,
+                        entry.cleanup.session_id,
                         OperationState.FAILED,
                         error=error,
                     )
@@ -379,10 +402,13 @@ class RdsTunnelService:
                         self._handle(entry.tunnel, managed, TunnelOwner.GUI),
                         managed.exit_code,
                         managed.error,
+                        entry.expires_at,
                     )
                 )
                 if managed.state is not OperationState.RUNNING:
                     self._managed.pop(operation_id, None)
+                    if managed.error is None and self._pending_cleanup is not None:
+                        self._pending_cleanup.clear_rds_cleanup(entry.cleanup)
             return active
 
     @logged_operation("rds", "stop", completion=False)
@@ -392,6 +418,7 @@ class RdsTunnelService:
         *,
         context: OperationContext | None = None,
         reason: SessionEndReason | None = None,
+        verify_port: bool = False,
     ) -> TunnelHandle:
         if self._managed_runner is None:
             raise _configuration("rds.tunnel.managed_runner.unavailable")
@@ -407,8 +434,15 @@ class RdsTunnelService:
                 managed = self._managed_runner.stop(operation_id)
             finally:
                 self._managed.pop(operation_id, None)
+            port_released = not verify_port or self.local_port_available(tunnel.local_port)
             if managed.error is not None:
                 raise managed.error
+            if self._pending_cleanup is not None:
+                self._pending_cleanup.clear_rds_cleanup(entry.cleanup)
+            if not port_released:
+                raise PluginExecutionError(
+                    "plugin.stop.failed", f"Local port {tunnel.local_port} remains in use"
+                )
             context.report(
                 "stopped", "rds.tunnel.stopped", completed=1, total=1, target=tunnel.name
             )
@@ -434,13 +468,52 @@ class RdsTunnelService:
             first_error: ApplicationError | None = None
             for operation_id in operation_ids:
                 try:
-                    stopped.append(self.stop(operation_id))
+                    stopped.append(self.stop(operation_id, verify_port=True))
                 except ApplicationError as error:
                     if first_error is None:
                         first_error = error
+                except Exception as error:
+                    if first_error is None:
+                        first_error = PluginExecutionError(
+                            "plugin.stop.failed", type(error).__name__
+                        )
             if first_error is not None:
                 raise first_error
             return stopped
+
+    def recover_pending_cleanup(self, profile_id: int | None = None) -> None:
+        store = self._pending_cleanup
+        if store is None:
+            return
+        with self._managed_lock:
+            active = {entry.cleanup for entry in self._managed.values()}
+            for entry in store.list_pending_rds_cleanup():
+                if entry in active or (profile_id is not None and entry.profile_id != profile_id):
+                    continue
+                try:
+                    profile = self._profiles.resolve(entry.profile_id)
+                    if (profile.account_id, profile.user_id) != (entry.account_id, entry.user_id):
+                        continue
+                    credentials = self._sessions.credentials(entry.profile_id)
+                    if credentials is None:
+                        continue
+                    self._managed_instances.end_session(credentials, entry.region, entry.session_id)
+                except ApplicationError as error:
+                    if self._activity_logs is not None:
+                        self._activity_logs.record(
+                            feature="rds",
+                            operation="stop",
+                            result="failed",
+                            target="-",
+                            message_code=error.message_code,
+                            profile_id=entry.profile_id,
+                            region=entry.region,
+                            aws_service=error.aws_service,
+                            aws_action=error.aws_action,
+                            retryable=error.retryable,
+                        )
+                else:
+                    store.clear_rds_cleanup(entry)
 
     def _prepare(
         self, request: StartTunnelRequest

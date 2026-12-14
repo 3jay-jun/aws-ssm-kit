@@ -16,7 +16,7 @@ from aws_connect.application.operations import (
     OperationResult,
     OperationState,
 )
-from aws_connect.application.ports import PluginDiagnostic, StartedSsmSession
+from aws_connect.application.ports import PendingRdsCleanup, PluginDiagnostic, StartedSsmSession
 from aws_connect.application.rds_tunnel_operation import RdsTunnelOperationCoordinator
 from aws_connect.application.rds_tunnel_service import (
     PORT_FORWARD_DOCUMENT,
@@ -67,6 +67,13 @@ def tunnel(mode: TargetMode = TargetMode.FIXED) -> TunnelSession:
         13306,
         mode,
         "i-0123456789abcdef0" if mode is TargetMode.FIXED else None,
+    )
+
+
+def pending(session_id: str) -> PendingRdsCleanup:
+    owner = profile()
+    return PendingRdsCleanup(
+        owner.require_id(), owner.account_id, owner.user_id, owner.region, session_id
     )
 
 
@@ -442,10 +449,18 @@ def test_stop_all_attempts_every_gui_owned_tunnel_before_reporting_failure() -> 
     service._managed_runner = Mock()
     service._managed = {
         "operation-one": _ManagedTunnel(
-            tunnel(), "i-0123456789abcdef0", 1, "ssm-one", datetime(2026, 9, 11, tzinfo=UTC)
+            tunnel(),
+            "i-0123456789abcdef0",
+            1,
+            pending("ssm-one"),
+            datetime(2026, 9, 11, tzinfo=UTC),
         ),
         "operation-two": _ManagedTunnel(
-            tunnel(), "i-0123456789abcdef0", 2, "ssm-two", datetime(2026, 9, 11, tzinfo=UTC)
+            tunnel(),
+            "i-0123456789abcdef0",
+            2,
+            pending("ssm-two"),
+            datetime(2026, 9, 11, tzinfo=UTC),
         ),
     }
     failure = PluginExecutionError("plugin.stop.failed", "test cleanup failure")
@@ -461,9 +476,44 @@ def test_stop_all_attempts_every_gui_owned_tunnel_before_reporting_failure() -> 
 
     assert raised.value is failure
     assert service.stop.call_args_list == [  # type: ignore[attr-defined]
-        call("operation-one"),
-        call("operation-two"),
+        call("operation-one", verify_port=True),
+        call("operation-two", verify_port=True),
     ]
+
+
+def test_unconfirmed_rds_cleanup_is_retried_with_original_profile_and_region() -> None:
+    service, sessions, _store, gateway, _runner = build_tunnel_service()
+    cleanup = Mock()
+    cleanup.list_pending_rds_cleanup.return_value = [pending("ssm-rds")]
+    sessions.credentials.return_value = sessions.require_credentials.return_value
+    service._pending_cleanup = cleanup
+    service._managed_runner = Mock()
+    entry = pending("ssm-rds")
+    service._managed = {
+        "operation-rds": _ManagedTunnel(
+            tunnel(), "i-0123456789abcdef0", 5, entry, datetime(2026, 9, 11, tzinfo=UTC)
+        )
+    }
+    service._managed_runner.stop.return_value = ManagedSsmSession(
+        "operation-rds",
+        5,
+        "ssm-rds",
+        OperationState.FAILED,
+        0,
+        PluginExecutionError("session.end.failed", "timeout"),
+    )
+    service.recover_pending_cleanup()
+    gateway.end_session.assert_not_called()
+    with pytest.raises(PluginExecutionError, match="session.end.failed"):
+        service.stop_all()
+    cleanup.clear_rds_cleanup.assert_not_called()
+
+    service.recover_pending_cleanup()
+
+    gateway.end_session.assert_called_once_with(
+        sessions.credentials.return_value, entry.region, entry.session_id
+    )
+    cleanup.clear_rds_cleanup.assert_called_once_with(entry)
 
 
 def test_terminal_tunnel_failure_is_returned_once_then_metadata_is_released() -> None:
@@ -475,7 +525,11 @@ def test_terminal_tunnel_failure_is_returned_once_then_metadata_is_released() ->
     )
     service._managed = {
         "operation-rds": _ManagedTunnel(
-            tunnel(), "i-0123456789abcdef0", 5, "ssm-rds", datetime(2026, 9, 11, tzinfo=UTC)
+            tunnel(),
+            "i-0123456789abcdef0",
+            5,
+            pending("ssm-rds"),
+            datetime(2026, 9, 11, tzinfo=UTC),
         )
     }
 
@@ -493,7 +547,11 @@ def test_tunnel_status_exception_becomes_one_terminal_result_and_releases_metada
     service._managed_runner.status.side_effect = failure
     service._managed = {
         "operation-rds": _ManagedTunnel(
-            tunnel(), "i-0123456789abcdef0", 5, "ssm-rds", datetime(2026, 9, 11, tzinfo=UTC)
+            tunnel(),
+            "i-0123456789abcdef0",
+            5,
+            pending("ssm-rds"),
+            datetime(2026, 9, 11, tzinfo=UTC),
         )
     }
 

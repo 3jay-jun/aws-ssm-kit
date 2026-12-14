@@ -30,11 +30,15 @@ _RESULTS = {
 class WinFspSetupWidget(QWidget):
     error_raised = Signal(object)
     readiness_changed = Signal(bool)
+    status_changed = Signal(object)
+    installing_changed = Signal(bool)
 
     def __init__(self, service: WinFspRuntimeService, runner: GuiTaskRunner) -> None:
         super().__init__()
         self._service, self._runner = service, runner
         self._busy = False
+        self._peer_installing = False
+        self._revision = 0
         self._status = WinFspStatus(RuntimeState.MISSING)
         self.label = QLabel("WinFsp 설치 상태를 확인하세요.")
         self.label.setObjectName("helper_text")
@@ -51,22 +55,52 @@ class WinFspSetupWidget(QWidget):
         QTimer.singleShot(0, self.refresh)
 
     def refresh(self) -> None:
-        if not self._busy:
-            self._runner.submit(self._service.inspect, self._loaded, self._failed)
+        if self._busy or self._peer_installing:
+            return
+        self._revision += 1
+        revision = self._revision
+
+        def loaded(status: WinFspStatus) -> None:
+            if revision == self._revision:
+                self._loaded(status)
+
+        def failed(error: ApplicationError) -> None:
+            if revision == self._revision:
+                self._failed(error)
+
+        self._runner.submit(self._service.inspect, loaded, failed)
 
     def _loaded(self, status: WinFspStatus) -> None:
+        self.apply_shared_status(status)
+        self.status_changed.emit(status)
+
+    def apply_shared_status(self, status: WinFspStatus) -> None:
+        self._revision += 1
         self._status = status
         self.label.setText(_LABELS[status.state])
         self.install_button.setText(
             "업데이트 / 복구" if status.state is RuntimeState.REPAIR_REQUIRED else "WinFsp 설치"
         )
         self.install_button.setEnabled(
-            status.state in (RuntimeState.MISSING, RuntimeState.REPAIR_REQUIRED)
+            not self._busy
+            and not self._peer_installing
+            and status.state in (RuntimeState.MISSING, RuntimeState.REPAIR_REQUIRED)
         )
-        self.readiness_changed.emit(status.ready)
+        self.readiness_changed.emit(status.ready and not self._busy and not self._peer_installing)
+
+    def observe_installation(self, installing: bool) -> None:
+        self._peer_installing = installing
+        self._revision += 1
+        self.check_button.setEnabled(not installing and not self._busy)
+        if installing:
+            self.install_button.setEnabled(False)
+            self.label.setText("WinFsp 설치 중… 관리자 승인 창을 확인하세요.")
+            self.readiness_changed.emit(False)
+        else:
+            self.refresh()
 
     def install(self) -> None:
-        if self._busy:
+        if self._busy or self._peer_installing:
             return
         replace = self._status.state is RuntimeState.REPAIR_REQUIRED
         message = (
@@ -78,6 +112,8 @@ class WinFspSetupWidget(QWidget):
         if QMessageBox.question(self, "WinFsp 설치", message) != QMessageBox.StandardButton.Yes:
             return
         self._busy = True
+        self._revision += 1
+        self.installing_changed.emit(True)
         self.check_button.setEnabled(False)
         self.install_button.setEnabled(False)
         self.label.setText("WinFsp 설치 중… 관리자 승인 창을 확인하세요.")
@@ -94,11 +130,14 @@ class WinFspSetupWidget(QWidget):
     def _installed(self, result: InstallResult) -> None:
         self._busy = False
         self.check_button.setEnabled(True)
+        self.installing_changed.emit(False)
         self._loaded(result.status)
         if result.outcome in _RESULTS:
             self.label.setText(_RESULTS[result.outcome])
 
     def _failed(self, error: ApplicationError) -> None:
+        if self._busy:
+            self.installing_changed.emit(False)
         self._busy = False
         self.check_button.setEnabled(True)
         self.label.setText("WinFsp 상태 확인 또는 설치에 실패했습니다. 환경 진단으로 재시도하세요.")

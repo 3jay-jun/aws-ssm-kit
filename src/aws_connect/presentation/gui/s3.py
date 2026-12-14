@@ -120,6 +120,7 @@ class S3Page(QWidget):
         self._upload_task: TaskHandle | None = None
         self._upload_in_progress = False
         self._download_task: TaskHandle | None = None
+        self._download_cancel_requested = False
         self._download_in_progress = False
         self._download_states: dict[tuple[str, str], str] = {}
         self._download_selected: set[tuple[str, str]] = set()
@@ -216,6 +217,11 @@ class S3Page(QWidget):
             "s3-download.svg", "다운로드", self.download_selected_objects
         )
         header.addWidget(self.open_object_button)
+        self.cancel_download_button = QPushButton("다운로드 취소")
+        self.cancel_download_button.setObjectName("s3_cancel_download")
+        self.cancel_download_button.clicked.connect(self.cancel_download)
+        self.cancel_download_button.hide()
+        header.addWidget(self.cancel_download_button)
         self.delete_object_button = self._action_button(
             "common-delete.svg", "선택 파일 삭제", self.delete_selected_object, danger=True
         )
@@ -479,7 +485,18 @@ class S3Page(QWidget):
         self._failed_only = value
         self._render_queue_state()
 
+    @property
+    def has_pending_work(self) -> bool:
+        return bool(
+            self._selected_files
+            or self._upload_in_progress
+            or self._preparing_upload
+            or self._download_in_progress
+        )
+
     def set_profile(self, profile_id: int | None) -> None:
+        if profile_id == self._profile_id:
+            return
         self.cancel_upload()
         self.cancel_download()
         self._profile_generation += 1
@@ -828,6 +845,11 @@ class S3Page(QWidget):
     def _sync_object_actions(self) -> None:
         selected = self._selected_objects()
         self.open_object_button.setEnabled(bool(selected) and not self._download_in_progress)
+        self.cancel_download_button.setVisible(self._download_in_progress)
+        self.cancel_download_button.setEnabled(not self._download_cancel_requested)
+        self.cancel_download_button.setText(
+            "취소 중…" if self._download_cancel_requested else "다운로드 취소"
+        )
         self.delete_object_button.setEnabled(len(selected) == 1 and not selected[0].is_prefix)
 
     def _selected_objects(self) -> list[S3Object]:
@@ -855,6 +877,7 @@ class S3Page(QWidget):
         if destination_root is None or generation != self._profile_generation:
             return
         self._download_generation = generation
+        self._download_cancel_requested = False
         self._download_selected = {(bucket, item.key) for item in selected}
         self._download_current = None
         for key in self._download_selected:
@@ -862,7 +885,7 @@ class S3Page(QWidget):
         self._download_spinner.start()
         self._render_download_states()
         self._download_in_progress = True
-        self.open_object_button.setEnabled(False)
+        self._sync_object_actions()
 
         def action() -> DownloadPlan:
             return self._s3.prepare_download(selected, destination_root, bucket, profile_id)
@@ -879,12 +902,21 @@ class S3Page(QWidget):
             )
 
     def _download_prepared(self, value: Any) -> None:
-        if self._download_generation != self._profile_generation or self._closing:
+        if (
+            self._download_cancel_requested
+            or self._download_generation != self._profile_generation
+            or self._closing
+        ):
             self._download_cancelled()
             return
         plan: DownloadPlan = value
         policy = self._confirm_download(self, plan)
-        if policy is None or self._download_generation != self._profile_generation or self._closing:
+        if (
+            policy is None
+            or self._download_cancel_requested
+            or self._download_generation != self._profile_generation
+            or self._closing
+        ):
             self._finish_download_states("")
             self._download_in_progress = False
             self._sync_object_actions()
@@ -926,6 +958,9 @@ class S3Page(QWidget):
         self._finish_shutdown()
 
     def _download_failed(self, error: ApplicationError) -> None:
+        if self._download_cancel_requested:
+            self._download_cancelled()
+            return
         self._finish_download_states("실패")
         self._download_in_progress = False
         self._download_task = None
@@ -1348,6 +1383,10 @@ class S3Page(QWidget):
             self._upload_task.cancel()
 
     def cancel_download(self) -> None:
+        if not self._download_in_progress or self._download_cancel_requested:
+            return
+        self._download_cancel_requested = True
+        self._sync_object_actions()
         if self._download_task is not None:
             self._download_task.cancel()
 

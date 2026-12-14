@@ -134,6 +134,7 @@ class FeatureCard(QFrame):
 class DashboardPage(QScrollArea):
     activated = Signal(str)
     error_raised = Signal(object)
+    add_profile_requested = Signal()
 
     def __init__(
         self,
@@ -161,6 +162,11 @@ class DashboardPage(QScrollArea):
         )
         head.addLayout(copy, 1)
         actions = QVBoxLayout()
+        self.add_profile_button = QPushButton("AWS 프로필 추가")
+        self.add_profile_button.setObjectName("dashboard_add_profile")
+        self.add_profile_button.setProperty("variant", "primary")
+        self.add_profile_button.clicked.connect(self.add_profile_requested.emit)
+        actions.addWidget(self.add_profile_button)
         self.refresh_button = QPushButton("권한 상태 새로 확인")
         self.refresh_button.setObjectName("dashboard_permissions_refresh")
         set_button_icon(self.refresh_button, "common-refresh.svg")
@@ -240,6 +246,9 @@ class DashboardPage(QScrollArea):
         for card in self.cards.values():
             card.apply_capability(None)
         self.refresh_button.setEnabled(profile_id is not None and self._service is not None)
+
+    def set_profiles_available(self, available: bool) -> None:
+        self.add_profile_button.setVisible(not available)
 
     def refresh_permissions(self) -> None:
         service, profile_id = self._service, self._profile_id

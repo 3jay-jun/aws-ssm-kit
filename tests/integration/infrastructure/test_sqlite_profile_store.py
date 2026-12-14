@@ -6,6 +6,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
+from aws_connect.application.ports import PendingRdsCleanup
 from aws_connect.application.rds_tunnel_service import (
     SaveTunnelSessionRequest,
     TunnelSessionService,
@@ -51,12 +52,28 @@ def test_v12_tunnel_migrates_to_default_duration_and_enforces_check(
             )
         assert legacy.current_schema_version() == 12
     upgraded = SqliteProfileStore(database)
-    assert upgraded.current_schema_version() == 13
+    assert upgraded.current_schema_version() == 14
     assert upgraded.list_tunnels(owner.require_id())[0].session_duration_hours == 12
     for invalid in (36, 2, 0, None):
         with sqlite3.connect(database) as connection, pytest.raises(sqlite3.IntegrityError):
             connection.execute("UPDATE tunnel_sessions SET session_duration_hours=?", (invalid,))
-    assert SqliteProfileStore(database).current_schema_version() == 13
+    assert SqliteProfileStore(database).current_schema_version() == 14
+
+
+def test_pending_rds_cleanup_survives_reopen_and_clear(tmp_path: Path) -> None:
+    database = tmp_path / "state.db"
+    store = SqliteProfileStore(database)
+    owner = store.create(profile("owner"))
+    entry = PendingRdsCleanup(
+        owner.require_id(), owner.account_id, owner.user_id, owner.region, "test-rds"
+    )
+    store.remember_rds_cleanup(entry)
+    store.remember_rds_cleanup(entry)
+
+    restarted = SqliteProfileStore(database)
+    assert restarted.list_pending_rds_cleanup() == [entry]
+    restarted.clear_rds_cleanup(entry)
+    assert store.list_pending_rds_cleanup() == []
 
 
 def test_saved_duration_roundtrip_update_rename_and_clone(tmp_path: Path) -> None:
@@ -192,7 +209,7 @@ def test_versioned_settings_migration_persists_and_deletes_values(tmp_path) -> N
     database = tmp_path / "state.db"
     store = SqliteProfileStore(database)
 
-    assert store.current_schema_version() == store.expected_schema_version == 13
+    assert store.current_schema_version() == store.expected_schema_version == 14
     assert store.get_setting("log.level") is None
     store.put_setting("log.level", "WARNING")
     store.put_setting("log.level", "ERROR")
@@ -340,7 +357,7 @@ def test_saved_secret_v7_migration_applies_snapshot_defaults(tmp_path) -> None:
     store = SqliteProfileStore(database)
     migrated = store.get_saved_secret_by_identifier(int(profile_id or 0), "db/legacy")
 
-    assert store.current_schema_version() == store.expected_schema_version == 13
+    assert store.current_schema_version() == store.expected_schema_version == 14
     assert migrated is not None
     assert migrated.value == ""
     assert migrated.lookup_mode is SecretLookupMode.DIRECT

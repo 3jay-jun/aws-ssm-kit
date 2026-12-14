@@ -9,6 +9,7 @@ from typing import Any
 
 from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -41,6 +42,7 @@ from aws_connect.application.ec2_service import (
     Ec2Service,
     Ec2Target,
     Ec2TargetFilter,
+    ExternalSessionHandle,
     filter_ec2_targets,
 )
 from aws_connect.application.operations import OperationContext, OperationResult, OperationState
@@ -63,6 +65,7 @@ from aws_connect.domain.tunnel_session import (
 )
 from aws_connect.presentation.gui.authenticated import AuthenticatedGuiRunner
 from aws_connect.presentation.gui.clipboard import copy_temporarily
+from aws_connect.presentation.gui.errors import map_error
 from aws_connect.presentation.gui.form_fields import form_field as _field
 from aws_connect.presentation.gui.icons import gui_icon, icon_text, set_button_icon
 from aws_connect.presentation.gui.list_rows import (
@@ -127,6 +130,7 @@ class Ec2Page(QWidget):
     _STALE_START_SECONDS = 15
     error_raised = Signal(object)
     notice_raised = Signal(str)
+    target_requested = Signal(int, str, str)
 
     def __init__(
         self,
@@ -147,8 +151,13 @@ class Ec2Page(QWidget):
         self._profile_id: int | None = None
         self._region = "ap-northeast-2"
         self._targets: list[Ec2Target] = []
+        self._inventory_loaded = False
+        self._loading_targets = False
+        self._requested_target: str | None = None
+        self.profile_name: Callable[[int], str] = lambda profile_id: f"프로필 #{profile_id}"
         self._target_by_id: dict[str, Ec2Target] = {}
         self._action_busy = False
+        self._poll_pending = False
         self._load_revision = 0
         self._starting_targets: dict[str, Ec2Target] = {}
         self._pending_until: dict[str, float] = {}
@@ -187,6 +196,7 @@ class Ec2Page(QWidget):
         self.filter = QLineEdit()
         self.filter.setObjectName("ec2_filter")
         self.filter.setPlaceholderText("이름, Instance ID, Private IP로 검색")
+        self.filter.setClearButtonEnabled(True)
         self.filter.addAction(
             gui_icon("common-search.svg"), QLineEdit.ActionPosition.LeadingPosition
         )
@@ -277,6 +287,9 @@ class Ec2Page(QWidget):
         self._region = selected_region
         self.region.setCurrentText(selected_region)
         self._targets = []
+        self._loading_targets = False
+        self._inventory_loaded = False
+        self._requested_target = None
         self._render_targets()
         if profile_id is not None:
             self.reload()
@@ -291,6 +304,7 @@ class Ec2Page(QWidget):
         self._load_revision += 1
         revision = self._load_revision
         profile_id = self._profile_id
+        self._loading_targets = True
         region = self.region.currentText().strip()
         if self.region.findText(region) < 0:
             self.region.addItem(region)
@@ -298,8 +312,10 @@ class Ec2Page(QWidget):
             self._reset_start_tracking()
             self._region = region
             self._targets = []
+            self._inventory_loaded = False
             self._render_targets()
         self.refresh_button.setEnabled(False)
+        self._sync_actions()
 
         def loaded(value: Any) -> None:
             if revision == self._load_revision:
@@ -307,10 +323,14 @@ class Ec2Page(QWidget):
 
         def failed(error: ApplicationError) -> None:
             if revision == self._load_revision:
+                self._loading_targets = False
+                self._requested_target = None
                 self._failed(error)
 
         def cancelled() -> None:
             if revision == self._load_revision:
+                self._loading_targets = False
+                self._requested_target = None
                 self._cancelled()
 
         def action() -> list[Ec2Target]:
@@ -322,6 +342,8 @@ class Ec2Page(QWidget):
             self._authenticated.submit(profile_id, action, loaded, failed, cancelled)
 
     def _targets_loaded(self, value: Any) -> None:
+        self._inventory_loaded = True
+        self._loading_targets = False
         self._action_busy = False
         self.refresh_button.setEnabled(True)
         targets = {target.instance_id: target for target in value}
@@ -350,6 +372,20 @@ class Ec2Page(QWidget):
         else:
             self._instance_timer.start()
         self._render_targets()
+        requested, self._requested_target = self._requested_target, None
+        if requested is not None:
+            if requested in self._target_by_id:
+                self._select_target(requested)
+            else:
+                self.notice_raised.emit("이 리전의 EC2 목록에서 연결 대상을 찾을 수 없습니다.")
+
+    def show_target(self, region: str, instance_id: str) -> None:
+        self.filter.clear()
+        self.favorites_only.setChecked(False)
+        self.status.setCurrentIndex(0)
+        self._requested_target = instance_id
+        self.region.setCurrentText(region or self._region)
+        self.reload()
 
     def _filters_changed(self) -> None:
         self._starting_targets = {
@@ -537,7 +573,15 @@ class Ec2Page(QWidget):
         )
         self.summary_icon.setVisible(target is not None and target.last_connected_at is not None)
         if target is None:
-            self.session_state.setText("인스턴스를 선택하세요.")
+            if self._loading_targets:
+                message = "EC2 목록을 불러오는 중입니다…"
+            elif self._inventory_loaded and not self._targets:
+                message = "이 리전에 EC2 인스턴스가 없습니다. 리전을 확인하세요."
+            elif self._targets and self.table.rowCount() == 0:
+                message = "검색 조건에 맞는 인스턴스가 없습니다. 검색 또는 필터를 확인하세요."
+            else:
+                message = "인스턴스를 선택하세요."
+            self.session_state.setText(message)
             return
         history = (
             f"마지막 연결 성공 ({ec2_connection_time(target.last_connected_at)})"
@@ -717,26 +761,78 @@ class Ec2Page(QWidget):
         self._poll_timer.start()
 
     def refresh_session_states(self) -> None:
+        if self._poll_pending:
+            return
+        self._poll_pending = True
         self._runner.submit(
             self._service.reap_external_sessions,
             self._sessions_loaded,
-            self._failed,
+            self._sessions_failed,
         )
 
+    def _sessions_failed(self, error: ApplicationError) -> None:
+        self._poll_pending = False
+        self._failed(error)
+
     def _sessions_loaded(self, value: Any) -> None:
-        all_handles = list(value)
-        handles = [item for item in all_handles if item.profile_id == self._profile_id]
+        self._poll_pending = False
+        all_handles: list[ExternalSessionHandle] = list(value)
         any_running = any(item.state is OperationState.RUNNING for item in all_handles)
-        for handle in handles:
-            if handle.error is not None:
-                self.error_raised.emit(handle.error)
-            elif handle.warning is not None:
-                self.notice_raised.emit(
-                    "터미널은 정상 종료되었습니다. AWS 세션 정리 요청은 확인이 필요합니다."
-                )
+        ended = [item for item in all_handles if item.state is not OperationState.RUNNING]
         self._sync_actions()
         if not any_running:
             self._poll_timer.stop()
+        if ended:
+            self._show_session_ended(ended)
+
+    def _show_session_ended(self, handles: list[ExternalSessionHandle]) -> None:
+        # The service returns each ended session once; exit codes do not identify idle timeout.
+        messages: list[str] = []
+        targets: dict[str, ExternalSessionHandle] = {}
+        for handle in handles:
+            target = f"{self.profile_name(handle.profile_id)} · {handle.instance_id}"
+            if handle.region:
+                target += f" · {handle.region}"
+            targets[target] = handle
+            message = target
+            if handle.error is not None:
+                message += f"\n{map_error(handle.error).message}"
+            if handle.warning is not None:
+                message += f"\n{map_error(handle.warning).message}"
+            messages.append(message)
+        dialog = QMessageBox(
+            QMessageBox.Icon.Information,
+            "EC2 터미널 연결 종료",
+            "EC2 터미널 연결이 종료되었습니다.\n\n"
+            + "\n\n".join(messages)
+            + "\n\n계속 사용하려면 EC2에서 터미널을 다시 열어 주세요.",
+            QMessageBox.StandardButton.Ok,
+            self.window(),
+        )
+        dialog.setObjectName("ec2_session_ended_dialog")
+        view_target = dialog.addButton("대상 보기", QMessageBox.ButtonRole.ActionRole)
+
+        def select_target() -> None:
+            if len(targets) == 1:
+                handle = next(iter(targets.values()))
+            else:
+                label, accepted = QInputDialog.getItem(
+                    self.window(),
+                    "EC2 연결 대상",
+                    "목록에서 확인할 연결",
+                    list(targets),
+                    editable=False,
+                )
+                if not accepted:
+                    return
+                handle = targets[label]
+            self.target_requested.emit(handle.profile_id, handle.region, handle.instance_id)
+
+        view_target.clicked.connect(select_target)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setModal(True)
+        dialog.open()
+        QApplication.alert(self.window())
 
     def _failed(self, error: ApplicationError) -> None:
         self._instance_timer.stop()
@@ -791,7 +887,10 @@ class RdsPage(QWidget):
         )
         self._rename_name_provider = rename_name_provider or _ask_rename_name
         self._endpoints = endpoints
+        self.profile_name: Callable[[int], str] = lambda profile_id: f"프로필 #{profile_id}"
         self._profile_id: int | None = None
+        self._load_revision = 0
+        self._load_revisions: dict[str, int] = {}
         self._saved: dict[int, TunnelSession] = {}
         self._active: dict[str, TunnelConnectionResult] = {}
         self._expired_tunnels: set[int] = set()
@@ -800,6 +899,7 @@ class RdsPage(QWidget):
         self._draft_visible = False
         self._relays_ready = False
         self._connection_busy = False
+        self._save_before_start: SaveTunnelSessionRequest | None = None
         self._starting = False
         self._shutdown_requested = False
         self._editor_baseline: tuple[object, ...] | None = None
@@ -1110,10 +1210,14 @@ class RdsPage(QWidget):
         self._actions_outside_scroll = False
         content.addWidget(self.editor_card, 1)
         root.addLayout(content, 1)
-        # Active rows are projected to the dashboard; the page itself uses the selected session.
+        self.active_heading = QLabel("활성 터널 · 모든 프로필")
+        self.active_heading.setObjectName("section_title")
+        self.active_heading.hide()
+        root.addWidget(self.active_heading)
         self.active_list = QListWidget()
         self.active_list.setObjectName("active_tunnels")
         self.active_list.hide()
+        self.active_list.setMaximumHeight(120)
         self.active_list.currentItemChanged.connect(self._active_selection_changed)
         root.addWidget(self.active_list)
         self.new_session(confirm_discard=False, add_draft=False)
@@ -1121,12 +1225,17 @@ class RdsPage(QWidget):
     def set_profile(self, profile_id: int | None) -> None:
         if self._profile_id == profile_id:
             return
+        if self._save_before_start is not None:
+            self._save_before_start = None
+            self._connection_busy = False
         self._profile_id = profile_id
+        self._load_revisions.clear()
         self._port_revision += 1
         self._saved.clear()
         self._active.clear()
         self._relays_ready = False
         self.relay.clear()
+        self.host_catalog.clear()
         self.relay_status.setText("중계 EC2 목록을 불러오는 중입니다…")
         self.new_session(confirm_discard=False, add_draft=False)
         if profile_id is not None:
@@ -1142,11 +1251,45 @@ class RdsPage(QWidget):
             self.host.show()
             return
         profile_id = self._profile_id
-        self._runner.submit(
+        self._load_for_profile(
+            "endpoints",
             lambda: endpoints.list(profile_id),
             self._endpoints_loaded,
             self._endpoints_failed,
         )
+
+    def _load_for_profile(
+        self,
+        kind: str,
+        operation: Callable[[], object],
+        loaded: Callable[[Any], None],
+        failed: Callable[[ApplicationError], None],
+        *,
+        cancelled: Callable[[], None] | None = None,
+    ) -> None:
+        profile_id = self._profile_id
+        if profile_id is None:
+            return
+        self._load_revision += 1
+        revision = self._load_revision
+        self._load_revisions[kind] = revision
+
+        def on_loaded(value: Any) -> None:
+            if self._load_revisions.get(kind) == revision:
+                loaded(value)
+
+        def on_failed(error: ApplicationError) -> None:
+            if self._load_revisions.get(kind) == revision:
+                failed(error)
+
+        def on_cancelled() -> None:
+            if self._load_revisions.get(kind) == revision and cancelled is not None:
+                cancelled()
+
+        if cancelled is not None and self._authenticated is not None:
+            self._authenticated.submit(profile_id, operation, on_loaded, on_failed, on_cancelled)
+        else:
+            self._runner.submit(operation, on_loaded, on_failed)
 
     def _endpoints_loaded(self, value: Any) -> None:
         # Rebuilding choices must not overwrite saved or unsaved editor values.
@@ -1195,10 +1338,11 @@ class RdsPage(QWidget):
             self._sync_endpoint_catalog()
 
     def reload(self) -> None:
-        if self._profile_id is None:
+        profile_id = self._profile_id
+        if profile_id is None:
             return
-        self._runner.submit(
-            lambda: self._sessions.list(self._profile_id), self._sessions_loaded, self._failed
+        self._load_for_profile(
+            "sessions", lambda: self._sessions.list(profile_id), self._sessions_loaded, self._failed
         )
 
     def _sessions_loaded(self, value: Any) -> None:
@@ -1253,19 +1397,13 @@ class RdsPage(QWidget):
             self._sync_editor_actions()
             profile_id = self._profile_id
 
-            def action() -> list[Ec2Target]:
-                return self._ec2.list_targets(profile_id)
-
-            if self._authenticated is None:
-                self._runner.submit(action, self._relays_loaded, self._failed)
-            else:
-                self._authenticated.submit(
-                    profile_id,
-                    action,
-                    self._relays_loaded,
-                    self._failed,
-                    lambda: self.tunnel_state.setText("MFA 인증 취소"),
-                )
+            self._load_for_profile(
+                "relays",
+                lambda: self._ec2.list_targets(profile_id),
+                self._relays_loaded,
+                self._failed,
+                cancelled=lambda: self.tunnel_state.setText("MFA 인증 취소"),
+            )
 
     def _relays_loaded(self, value: Any) -> None:
         current = self.relay.currentData()
@@ -1519,6 +1657,7 @@ class RdsPage(QWidget):
         self,
         request: SaveTunnelSessionRequest,
         completed: Callable[[TunnelSession], None],
+        failed: Callable[[ApplicationError], None] | None = None,
     ) -> None:
 
         def save_operation() -> TunnelSession:
@@ -1526,7 +1665,7 @@ class RdsPage(QWidget):
                 return self._sessions.update(request)
             return self._sessions.create(request)
 
-        self._runner.submit(save_operation, completed, self._failed)
+        self._runner.submit(save_operation, completed, failed or self._failed)
 
     def _saved_done(self, session: TunnelSession) -> None:
         self._selected_id = session.require_id()
@@ -1661,8 +1800,8 @@ class RdsPage(QWidget):
                 self._expired_tunnels.add(item.tunnel.require_id())
                 self.notice_raised.emit(f"{item.tunnel.name}: 세션 유지 시간 만료로 종료됨")
         terminal = [item for item in observed if item.handle.state is not OperationState.RUNNING]
-        observed = [item for item in observed if item.tunnel.profile_id == self._profile_id]
-        active = [item for item in observed if item.handle.state is OperationState.RUNNING]
+        all_active = [item for item in observed if item.handle.state is OperationState.RUNNING]
+        active = [item for item in all_active if item.tunnel.profile_id == self._profile_id]
         self._active = {
             item.handle.operation_id: item
             for item in active
@@ -1670,14 +1809,19 @@ class RdsPage(QWidget):
         }
         self._render_sessions()
         self.active_list.clear()
+        self.active_heading.setVisible(bool(all_active))
+        self.active_list.setVisible(bool(all_active))
         summaries: list[ActiveTunnelSummaryViewModel] = []
-        for operation_id, item in self._active.items():
+        for item in all_active:
+            operation_id = item.handle.operation_id
+            expiry = item.expires_at.astimezone().strftime("%m/%d %H:%M") if item.expires_at else ""
             summary = ActiveTunnelSummaryViewModel(
-                item.tunnel.name,
+                f"{self.profile_name(item.tunnel.profile_id)} · {item.tunnel.name}",
                 item.tunnel.local_port,
                 item.tunnel.host,
                 item.tunnel.remote_port,
                 operation_id,
+                expires=expiry,
             )
             row = QListWidgetItem()
             row.setData(Qt.ItemDataRole.UserRole, operation_id)
@@ -1757,22 +1901,41 @@ class RdsPage(QWidget):
             if self._is_editor_dirty():
                 request = self._save_request()
                 if request is not None:
-                    self._connection_busy = True
-                    self._sync_editor_actions()
-                    self.tunnel_state.setText("변경사항 저장 중…")
-                    self._persist(request, self._saved_then_start)
+                    self._save_then_start(request)
             else:
                 self.start()
         else:
             self.stop_operation(operation_id)
 
-    def _saved_then_start(self, session: TunnelSession) -> None:
-        self._selected_id = session.require_id()
-        self._saved[self._selected_id] = session
-        self._editor_baseline = self._editor_values()
-        self._connection_busy = False
-        self.notice_raised.emit("변경사항을 저장하고 RDS 터널 연결을 시작합니다.")
-        self.start(self._selected_id)
+    def _save_then_start(self, request: SaveTunnelSessionRequest) -> None:
+        self._save_before_start = request
+        self._connection_busy = True
+        self._sync_editor_actions()
+        self.tunnel_state.setText("변경사항 저장 중…")
+
+        def completed(session: TunnelSession) -> None:
+            if self._save_before_start is not request:
+                return
+            self._save_before_start = None
+            self._connection_busy = False
+            session_id = session.require_id()
+            self._saved[session_id] = session
+            if self._shutdown_requested or self._selected_id != request.tunnel_id:
+                self._sync_editor_actions()
+                return
+            self._selected_id = session_id
+            self._editor_baseline = self._editor_values()
+            self.notice_raised.emit("변경사항을 저장하고 RDS 터널 연결을 시작합니다.")
+            self.start(session_id)
+
+        def failed(error: ApplicationError) -> None:
+            if self._save_before_start is not request:
+                self.error_raised.emit(error)
+                return
+            self._save_before_start = None
+            self._failed(error)
+
+        self._persist(request, completed, failed)
 
     def stop_operation(self, operation_id: str) -> None:
         """Stop an owned tunnel selected from either the RDS page or dashboard."""
@@ -1828,7 +1991,7 @@ class RdsPage(QWidget):
         completed()
 
     def _failed(self, error: ApplicationError) -> None:
-        self._connection_busy = False
+        self._connection_busy = self._save_before_start is not None
         self._sync_editor_actions()
         self.tunnel_state.setText("작업 실패 · 앱은 계속 실행됩니다.")
         self.error_raised.emit(error)

@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import Mock
+
+import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -20,6 +23,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSystemTrayIcon,
     QWidget,
 )
 
@@ -207,7 +211,10 @@ class FakeOperations:
 
     def resume(self, operation_id: str, code: str | None) -> OperationResult[AuthenticationStatus]:
         self.resume_calls.append((operation_id, code))
-        profile = next(item for item in self.profiles.items if item.is_default)
+        if code is None:
+            return OperationResult(operation_id, OperationState.CANCELLED)
+        profile_id, _ = self.start_calls[-1]
+        profile = next(item for item in self.profiles.items if item.id == profile_id)
         status = AuthenticationStatus(
             profile,
             "READY",
@@ -294,7 +301,7 @@ def test_profile_change_resumes_mfa_and_refreshes_header_and_feature_data() -> N
     assert "인증됨" in window.profile_button.text()
     assert "user-2" not in window.profile_button.text()
     assert "1234 5678 9012" not in window.profile_button.text()
-    assert window.feature_data_revision == 2
+    assert window.feature_data_revision == 1
     assert operations.resume_calls == [("operation-1", "123456")]
     assert window.profile_dialog.session_duration.currentData() == 36
 
@@ -308,6 +315,20 @@ def test_header_refresh_button_forces_token_reissue() -> None:
     assert operations.start_calls == [(1, True)]
     assert operations.resume_calls == [("operation-1", "123456")]
     assert window.toast.text() == "토큰을 재발급했습니다."
+
+
+def test_cancelled_profile_switch_preserves_default_and_feature_profile() -> None:
+    window, profiles, operations = _window(auto_start=False)
+    window._mfa_code_provider = lambda _parent, _arn: None
+    window.reload_profiles()
+    window.connect_profile(2)
+
+    assert next(item.id for item in profiles.items if item.is_default) == 1
+    assert window._active_profile_id == 1
+    assert "개발계" in window.profile_button.text()
+    assert window.feature_data_revision == 0
+    assert window.pages.isEnabled()
+    assert operations.resume_calls == [("operation-1", None)]
 
 
 def test_profile_crud_fields_mask_credentials_and_errors_do_not_close_app() -> None:
@@ -334,6 +355,40 @@ def test_profile_crud_fields_mask_credentials_and_errors_do_not_close_app() -> N
     assert window.error_dialog is not None
     assert not window.isHidden() or not window.isVisible()
     assert profiles.deleted == [2]
+
+
+@pytest.mark.parametrize("reload_fails", [False, True])
+def test_profile_save_blocks_resubmission_until_profile_list_refresh_finishes(
+    reload_fails: bool,
+) -> None:
+    window, profiles, _operations = _window(auto_start=False)
+    window.reload_profiles()
+    window._new_profile()
+    dialog = window.profile_dialog
+    dialog.name.setText("새 AWS 프로필")
+    runner = Mock()
+    window._runner = runner
+
+    dialog.save_button.click()
+    save, saved, _failed = runner.submit.call_args.args
+    created_profile = save()
+    saved(created_profile)
+
+    assert dialog.profile_list.currentItem().data(Qt.ItemDataRole.UserRole) == created_profile.id
+    assert not dialog.save_button.isEnabled()
+    dialog.save_button.click()
+    assert runner.submit.call_count == 2
+    assert [item.id for item in profiles.items].count(created_profile.id) == 1
+
+    reload_profiles, loaded, reload_failed = runner.submit.call_args.args
+    if reload_fails:
+        reload_failed(ConfigurationError("profile.not_found", "test refresh failure"))
+        assert window.last_error is not None
+        assert window.last_error.message_code == "profile.not_found"
+    else:
+        loaded(reload_profiles())
+    assert dialog.save_button.isEnabled()
+    assert dialog.profile_list.currentItem().data(Qt.ItemDataRole.UserRole) == created_profile.id
 
 
 def test_profile_dialog_omits_implementation_mfa_and_preserves_masked_credentials() -> None:
@@ -570,6 +625,7 @@ def test_gui_entry_point_wires_composed_connection_lifecycle(monkeypatch) -> Non
     window = Mock()
     monkeypatch.setattr(gui_main, "build_application_services", lambda: services)
     monkeypatch.setattr(gui_main, "QApplication", lambda _argv: application)
+    monkeypatch.setattr(gui_main, "_single_instance", lambda: nullcontext(Mock()))
     captured: dict[str, object] = {}
 
     def capture(*_args, **kwargs):
@@ -582,6 +638,46 @@ def test_gui_entry_point_wires_composed_connection_lifecycle(monkeypatch) -> Non
     app_icon = application.setWindowIcon.call_args.args[0]
     assert not app_icon.isNull()
     window.show.assert_called_once_with()
+
+
+def test_gui_second_launch_activates_first_instance_before_building_services(
+    monkeypatch, tmp_path
+) -> None:
+    from aws_connect import gui_main
+
+    app = _app()
+    build_services = Mock()
+    monkeypatch.setattr(gui_main, "user_data_directory", lambda: tmp_path)
+    monkeypatch.setattr(gui_main, "build_application_services", build_services)
+    monkeypatch.setattr(gui_main, "QApplication", lambda _argv: app)
+
+    with gui_main._single_instance() as first:
+        assert first is not None
+        assert gui_main.main([]) == 0
+        build_services.assert_not_called()
+        assert first.hasPendingConnections() or first.waitForNewConnection(500)
+        connection = first.nextPendingConnection()
+        assert connection is not None
+        connection.close()
+
+    with gui_main._single_instance() as restarted:
+        assert restarted is not None
+
+
+def test_window_close_can_fully_exit_without_a_system_tray(monkeypatch) -> None:
+    app = _app()
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: False)
+    window, _profiles, _operations = _window(auto_start=False)
+    window.show()
+
+    window.close()
+    dialog = window._close_confirmation
+    assert dialog is not None
+    assert {button.text() for button in dialog.buttons()} == {"완전 종료", "취소"}
+    next(button for button in dialog.buttons() if button.text() == "완전 종료").click()
+    app.processEvents()
+
+    assert window.isHidden()
 
 
 def test_dashboard_has_no_active_tunnel_summary() -> None:
@@ -660,7 +756,7 @@ def test_sidebar_profile_menu_switches_profiles_and_exposes_secondary_actions() 
     window.profile_dialog.close()
     select.trigger()
     assert "운영계" in window.profile_button.text()
-    assert window.feature_data_revision == 2
+    assert window.feature_data_revision == 1
 
 
 def test_s3_navigation_is_an_accordion_and_keeps_active_child_visible() -> None:
@@ -794,7 +890,7 @@ def test_desktop_shell_uses_mockup_geometry_tokens_exactly() -> None:
         24,
         20,
     )
-    window.close()
+    window.hide()
 
 
 def test_task_runner_executes_blocking_call_off_gui_thread() -> None:

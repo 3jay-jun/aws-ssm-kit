@@ -28,6 +28,7 @@ from aws_connect.application.ports import (
 from aws_connect.domain.errors import PluginExecutionError
 from aws_connect.infrastructure.data_protection import protect_current_user_bytes
 from aws_connect.infrastructure.masking import mask
+from aws_connect.infrastructure.windows_drive_runtime import OwnedProcessJob
 
 MINIMUM_PLUGIN_VERSION = (1, 2, 0, 0)
 _VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)\.(\d+)")
@@ -49,27 +50,37 @@ VersionReader = Callable[[Path], str]
 class _SessionProcessAdapter:
     """Normalize subprocess timeout behavior to the Application port contract."""
 
-    def __init__(self, process: PluginProcess) -> None:
+    def __init__(self, process: PluginProcess, job: OwnedProcessJob | None = None) -> None:
         self._process = process
+        self._job = job
 
     @property
     def pid(self) -> int:
         return self._process.pid
 
     def poll(self) -> int | None:
-        return self._process.poll()
+        exit_code = self._process.poll()
+        if exit_code is not None and self._job is not None:
+            self._job.close()
+        return exit_code
 
     def wait(self, timeout: float | None = None) -> int:
         try:
-            return self._process.wait(timeout=timeout)
+            exit_code = self._process.wait(timeout=timeout)
         except subprocess.TimeoutExpired as error:
             raise TimeoutError("Session Manager Plugin did not exit in time") from error
+        if self._job is not None:
+            self._job.close()
+        return exit_code
 
     def terminate(self) -> None:
         self._process.terminate()
 
     def kill(self) -> None:
-        self._process.kill()
+        if self._job is None:
+            self._process.kill()
+        else:
+            self._job.close()
 
 
 class _TerminalSessionProcess:
@@ -270,7 +281,7 @@ def _start_process(argv: Sequence[str]) -> PluginProcess:
 
 def _start_background_process(argv: Sequence[str]) -> PluginProcess:
     """Keep port forwarding owned by the app without creating a Windows console."""
-    return subprocess.Popen(  # noqa: S603  # nosec B603
+    process = subprocess.Popen(  # noqa: S603  # nosec B603
         list(argv),
         shell=False,
         stdin=subprocess.DEVNULL,
@@ -278,6 +289,14 @@ def _start_background_process(argv: Sequence[str]) -> PluginProcess:
         stderr=subprocess.DEVNULL,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
+    if os.name != "nt":
+        return process
+    try:
+        job = OwnedProcessJob(process.pid, error_code="plugin.start.failed")
+    except Exception:
+        _stop_dispatch(process)
+        raise
+    return _SessionProcessAdapter(process, job)
 
 
 def _start_terminal_process(argv: Sequence[str]) -> PluginProcess:

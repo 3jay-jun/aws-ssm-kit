@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from aws_connect.application.ports import PrivateFileAccess
+from aws_connect.application.ports import PendingRdsCleanup, PrivateFileAccess
 from aws_connect.domain.aws_profile import AwsProfile, SessionCredentials
 from aws_connect.domain.errors import ConfigurationError
 from aws_connect.domain.execution_log import (
@@ -218,6 +218,23 @@ MIGRATIONS += (
         ALTER TABLE tunnel_sessions ADD COLUMN session_duration_hours INTEGER NOT NULL DEFAULT 12
         CHECK (session_duration_hours IN (1, 8, 12, 24));
     """,
+    ),
+)
+
+
+MIGRATIONS += (
+    (
+        14,
+        """
+        CREATE TABLE pending_rds_cleanup (
+            profile_id INTEGER NOT NULL REFERENCES aws_profiles(id) ON DELETE CASCADE,
+            account_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            region TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            PRIMARY KEY (profile_id, region, session_id)
+        );
+        """,
     ),
 )
 
@@ -710,6 +727,30 @@ class SqliteProfileStore:
                 "SELECT * FROM tunnel_sessions WHERE profile_id=? ORDER BY name", (profile_id,)
             ).fetchall()
         return [_tunnel(row) for row in rows]
+
+    def list_pending_rds_cleanup(self) -> builtins.list[PendingRdsCleanup]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT profile_id, account_id, user_id, region, session_id "
+                "FROM pending_rds_cleanup"
+            ).fetchall()
+        return [PendingRdsCleanup(*row) for row in rows]
+
+    def remember_rds_cleanup(self, entry: PendingRdsCleanup) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO pending_rds_cleanup
+                (profile_id, account_id, user_id, region, session_id) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(profile_id, region, session_id) DO NOTHING""",
+                (entry.profile_id, entry.account_id, entry.user_id, entry.region, entry.session_id),
+            )
+
+    def clear_rds_cleanup(self, entry: PendingRdsCleanup) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "DELETE FROM pending_rds_cleanup WHERE profile_id=? AND region=? AND session_id=?",
+                (entry.profile_id, entry.region, entry.session_id),
+            )
 
     def get_tunnel(self, tunnel_id: int) -> TunnelSession | None:
         with self._connect() as connection:

@@ -312,10 +312,15 @@ def test_profile_change_cancels_owned_upload_and_clears_files(tmp_path: Path) ->
     s3 = Mock()
     s3.list_buckets.return_value = []
     page = S3Page(locations, s3, ImmediateRunner())  # type: ignore[arg-type]
+    page.set_profile(7)
     token = CancellationToken()
+    page.set_files([source])
     page._upload_task = Handle(token)  # type: ignore[assignment]
     page._upload_in_progress = True
-    page.set_files([source])
+
+    page.set_profile(7)
+    assert not token.is_cancellation_requested
+    assert page._selected_files == [source]
 
     page.set_profile(None)
 

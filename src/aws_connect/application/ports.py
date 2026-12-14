@@ -67,6 +67,21 @@ class TunnelSessionStore(Protocol):
     def touch_tunnel(self, tunnel_id: int, used_at: datetime) -> None: ...
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class PendingRdsCleanup:
+    profile_id: int
+    account_id: str
+    user_id: str
+    region: str
+    session_id: str
+
+
+class PendingRdsCleanupStore(Protocol):
+    def list_pending_rds_cleanup(self) -> list[PendingRdsCleanup]: ...
+    def remember_rds_cleanup(self, entry: PendingRdsCleanup) -> None: ...
+    def clear_rds_cleanup(self, entry: PendingRdsCleanup) -> None: ...
+
+
 class CredentialProtector(Protocol):
     def protect(self, value: str) -> bytes: ...
     def unprotect(self, value: bytes) -> str: ...

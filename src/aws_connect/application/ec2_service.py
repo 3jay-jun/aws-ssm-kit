@@ -143,6 +143,7 @@ class ExternalSessionHandle:
     exit_code: int | None = None
     error: ApplicationError | None = None
     warning: ApplicationError | None = None
+    region: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,7 +319,7 @@ class Ec2Service:
             )
         if document_name is None and parameters is None and managed.state is OperationState.RUNNING:
             self._record_connection(profile.require_id(), selected_region, instance_id)
-        return self._external_handle(managed, profile.require_id(), instance_id)
+        return self._external_handle(managed, profile.require_id(), instance_id, selected_region)
 
     def _record_connection(self, profile_id: int, region: str, instance_id: str) -> None:
         if self._activity_logs is not None:
@@ -365,7 +366,9 @@ class Ec2Service:
                     error=error,
                 )
             handles.append(
-                self._external_handle(managed, metadata.profile_id, metadata.instance_id)
+                self._external_handle(
+                    managed, metadata.profile_id, metadata.instance_id, metadata.region
+                )
             )
             if managed.state is not OperationState.RUNNING:
                 with self._external_lock:
@@ -416,7 +419,9 @@ class Ec2Service:
             with self._external_lock:
                 self._external.pop(operation_id, None)
         context.report("stopped", "ec2.session.stopped", completed=1, total=1)
-        return self._external_handle(managed, metadata.profile_id, metadata.instance_id)
+        return self._external_handle(
+            managed, metadata.profile_id, metadata.instance_id, metadata.region
+        )
 
     def stop_external_for_profile(self, profile_id: int) -> list[ExternalSessionHandle]:
         with self._external_lock:
@@ -442,7 +447,7 @@ class Ec2Service:
 
     @staticmethod
     def _external_handle(
-        managed: ManagedSsmSession, profile_id: int, instance_id: str
+        managed: ManagedSsmSession, profile_id: int, instance_id: str, region: str
     ) -> ExternalSessionHandle:
         return ExternalSessionHandle(
             managed.operation_id,
@@ -454,6 +459,7 @@ class Ec2Service:
             managed.exit_code,
             managed.error,
             managed.warning,
+            region,
         )
 
     def _list(self, credentials: PlainCredentials, region: str, profile_id: int) -> list[Ec2Target]:

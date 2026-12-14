@@ -239,3 +239,12 @@ SQLite migration, 상태 폴링이 추가된다. 앱 완전 종료 시 안전 �
 - 사이드이펙트: 연결 소유권 정리가 끝나면 미전송 캐시를 디스크에 보존한 채 앱 종료를
   허용한다. 새 프로세스/포트/DB/의존성/AWS 작업 없음. 다음 실행에서 같은 설정으로 복구.
 - 다음 단계: 개발 앱 재시작, 배포 EXE 재빌드. 기존 QA-001/전체 실환경 게이트는 별도 후속.
+
+## 2026-12-14 종료 선택과 GUI 중복 실행 방지
+
+- 창 닫기와 트레이 종료 메뉴에 `완전 종료`, `트레이로 최소화`, `취소`를 추가했다.
+  `closeEvent`, `request_quit`, `QMessageBox`, `QLockFile`, `QLocalServer` 검색으로 기존 트레이 복원과 S3/RDS 종료 절차를 확인해 재사용했다.
+- 사용자 데이터 폴더의 Qt 잠금과 사용자 범위 로컬 소켓을 사용해 서비스 초기화 전에 중복 실행을 차단한다. 로컬 소켓으로 기존 창을 복원하며 완전 종료 후 잠금을 해제한다. Windows mutex 직접 연동도 가능하지만 별도 핸들 관리가 필요하다.
+- `.venv/Scripts/python.exe -m pytest tests/adapter/gui/test_shell.py tests/adapter/gui/test_ec2_rds.py tests/adapter/gui/test_s3_drives.py --no-cov -q -o cache_dir=.test-cache-gui-lifecycle` → 81 passed. 임시 폴더의 Windows 별도 프로세스 확인은 트레이 유지, 기존 창 복원, 종료 후 재실행을 통과했다.
+- 변경한 소스의 Ruff와 mypy, `git diff --check` 통과. `./scripts/check.ps1`는 문서·포맷·린트·아키텍처 검사 통과 후 `lint-imports`의 uv 실행 경로 오류로 중단됐다. `.venv/Scripts/python.exe -c 'from importlinter.cli import lint_imports; lint_imports()'`로 의존성 계약 2개 통과를 확인했다.
+- 런타임 변경은 GUI 잠금 파일과 로컬 통신이다. 배포 EXE 반영 시 기존 패키지 재빌드 절차를 적용한다.

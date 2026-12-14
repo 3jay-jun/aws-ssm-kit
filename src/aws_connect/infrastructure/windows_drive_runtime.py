@@ -56,9 +56,9 @@ class _ExtendedLimits(ctypes.Structure):
 
 
 class OwnedProcessJob:
-    """Kill only our mount child if its owning application dies unexpectedly."""
+    """Kill only an owned child when its Windows job handle closes."""
 
-    def __init__(self, pid: int) -> None:
+    def __init__(self, pid: int, *, error_code: str = "drive.process.failed") -> None:
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         self._kernel = kernel
         kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
@@ -87,9 +87,7 @@ class OwnedProcessJob:
                 or not kernel.AssignProcessToJobObject(self._handle, process)
             ):
                 self.close()
-                raise ConfigurationError(
-                    "drive.process.failed", "Cannot own mount process lifetime"
-                )
+                raise ConfigurationError(error_code, "Cannot own child process lifetime")
         finally:
             if process:
                 kernel.CloseHandle(process)

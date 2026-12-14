@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import boto3  # type: ignore[import-untyped]
+from botocore.config import Config  # type: ignore[import-untyped]
 from botocore.exceptions import BotoCoreError, ClientError  # type: ignore[import-untyped]
 
 from aws_connect.application.ports import (
@@ -89,7 +90,16 @@ class Boto3ManagedInstanceGateway:
         )
 
     def end_session(self, credentials: PlainCredentials, region: str, session_id: str) -> None:
-        client = _client("ssm", credentials, region)
+        client = _client(
+            "ssm",
+            credentials,
+            region,
+            config=Config(
+                connect_timeout=2,
+                read_timeout=3,
+                retries={"mode": "standard", "total_max_attempts": 2},
+            ),
+        )
         try:
             client.terminate_session(SessionId=session_id)
         except (ClientError, BotoCoreError) as error:
@@ -181,7 +191,7 @@ class Boto3Ec2MetadataGateway:
             raise translate_aws_error(error, service="ec2", action=action) from error
 
 
-def _client(service: str, credentials: PlainCredentials, region: str) -> Any:
+def _client(service: str, credentials: PlainCredentials, region: str, **options: Any) -> Any:
     return observed_client(
         boto3.client(
             service,
@@ -189,6 +199,7 @@ def _client(service: str, credentials: PlainCredentials, region: str) -> Any:
             aws_access_key_id=credentials.access_key,
             aws_secret_access_key=credentials.secret_key,
             aws_session_token=credentials.session_token,
+            **options,
         )
     )
 

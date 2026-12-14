@@ -257,9 +257,7 @@ class S3DrivesPage(QWidget):
         editor.addLayout(toolbar)
         content.addWidget(self.editor_card, 1)
         layout.addLayout(content, 1)
-        hint = QLabel(
-            "창을 닫아도 연결은 유지됩니다. 트레이에서 완전 종료하면 안전하게 해제합니다."
-        )
+        hint = QLabel("트레이로 최소화하면 연결이 유지됩니다. 완전 종료하면 안전하게 해제합니다.")
         hint.setObjectName("helper_text")
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -274,6 +272,10 @@ class S3DrivesPage(QWidget):
         self._timer.timeout.connect(self.refresh)
         self._timer.start()
         self._actions()
+
+    @property
+    def has_unsaved_edits(self) -> bool:
+        return self._dirty
 
     def set_profile(self, profile_id: int | None) -> None:
         if profile_id == self._profile_id:
@@ -504,7 +506,14 @@ class S3DrivesPage(QWidget):
             )
         )
         self.open_button.setEnabled(enabled and state is DriveState.CONNECTED)
-        self.mapping_status.setText(_STATE_TEXT[state])
+        pending_uploads = (
+            selected is not None and self._items[selected.require_id()].pending_uploads
+        )
+        self.mapping_status.setText(
+            "미연결 · 미전송 데이터 보관 중 · 같은 설정으로 재연결"
+            if pending_uploads
+            else _STATE_TEXT[state]
+        )
         self.cancel_button.setVisible(not self._busy and self._dirty)
         self.cancel_button.setEnabled(enabled and self._dirty)
         self.status.setText(
