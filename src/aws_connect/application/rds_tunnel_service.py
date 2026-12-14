@@ -308,13 +308,16 @@ class RdsTunnelService:
     ) -> TunnelConnectionResult:
         """Start a GUI-owned tunnel and return immediately with a running handle."""
 
-        if self._managed_runner is None:
+        runner = self._managed_runner
+        if runner is None:
             raise _configuration("rds.tunnel.managed_runner.unavailable")
         context = context or OperationContext()
         context.raise_if_cancelled()
         profile, tunnel, credentials, target, parameters = self._prepare(request)
         context.report("target-validation", "rds.tunnel.target.validate", target=target)
-        managed = self._managed_runner.start(
+        profile_id = profile.require_id()
+        tunnel_id = tunnel.require_id()
+        managed = runner.start(
             credentials,
             profile.region,
             target,
@@ -322,49 +325,60 @@ class RdsTunnelService:
             parameters=parameters,
             context=context,
         )
-        connected_at = self._clock.now()
-        expires_at = connected_at + timedelta(hours=tunnel.session_duration_hours)
-        cleanup = PendingRdsCleanup(
-            profile.require_id(),
-            profile.account_id,
-            profile.user_id,
-            profile.region,
-            managed.session_id,
-        )
         with self._managed_lock:
-            if self._pending_cleanup is not None:
-                try:
+            journaled: PendingRdsCleanup | None = None
+            try:
+                connected_at = self._clock.now()
+                cleanup = PendingRdsCleanup(
+                    profile_id,
+                    profile.account_id,
+                    profile.user_id,
+                    profile.region,
+                    managed.session_id,
+                )
+                if self._pending_cleanup is not None:
                     self._pending_cleanup.remember_rds_cleanup(cleanup)
-                except Exception as error:
-                    stopped = self._managed_runner.stop(managed.operation_id)
-                    if stopped.error is not None:
-                        error.add_note(stopped.error.message_code)
-                    raise
-            self._managed[managed.operation_id] = _ManagedTunnel(
-                tunnel,
-                target,
-                managed.process_id,
-                cleanup,
-                expires_at,
-            )
-        self._store.touch_tunnel(tunnel.require_id(), self._clock.now())
-        record_success(
-            self._activity_logs,
-            "rds",
-            "start",
-            target=tunnel.name,
-            profile_id=profile.require_id(),
-            region=profile.region,
-            operation_id=context.operation_id,
-            metadata={"local_port": tunnel.local_port, "remote_port": tunnel.remote_port},
-        )
-        return TunnelConnectionResult(
-            self._saved.show(tunnel.require_id(), profile.require_id()),
-            target,
-            self._handle(tunnel, managed, TunnelOwner.GUI),
-            None,
-            expires_at=expires_at,
-        )
+                    journaled = cleanup
+                expires_at = connected_at + timedelta(hours=tunnel.session_duration_hours)
+                self._store.touch_tunnel(tunnel_id, connected_at)
+                result = TunnelConnectionResult(
+                    self._saved.show(tunnel_id, profile_id),
+                    target,
+                    self._handle(tunnel, managed, TunnelOwner.GUI),
+                    None,
+                    expires_at=expires_at,
+                )
+                record_success(
+                    self._activity_logs,
+                    "rds",
+                    "start",
+                    target=tunnel.name,
+                    profile_id=profile_id,
+                    region=profile.region,
+                    operation_id=context.operation_id,
+                    metadata={"local_port": tunnel.local_port, "remote_port": tunnel.remote_port},
+                )
+                self._managed[managed.operation_id] = _ManagedTunnel(
+                    tunnel, target, managed.process_id, cleanup, expires_at
+                )
+            except BaseException as start_error:
+                # Cleanup must still run when the usual stop logging is unavailable.
+                try:
+                    self._stop_managed(runner, managed.operation_id, journaled)
+                except Exception as cleanup_error:
+                    detail = (
+                        cleanup_error.message_code
+                        if isinstance(cleanup_error, ApplicationError)
+                        else type(cleanup_error).__name__
+                    )
+                    if isinstance(start_error, Exception):
+                        raise PluginExecutionError(
+                            "rds.tunnel.start.cleanup_failed",
+                            f"Start: {type(start_error).__name__}. Cleanup: {detail}.",
+                        ) from start_error
+                    start_error.add_note(f"RDS cleanup failed ({detail})")
+                raise
+            return result
 
     def active_tunnels(self, profile_id: int | None = None) -> list[TunnelConnectionResult]:
         if self._managed_runner is None:
@@ -420,7 +434,8 @@ class RdsTunnelService:
         reason: SessionEndReason | None = None,
         verify_port: bool = False,
     ) -> TunnelHandle:
-        if self._managed_runner is None:
+        runner = self._managed_runner
+        if runner is None:
             raise _configuration("rds.tunnel.managed_runner.unavailable")
         with self._managed_lock:
             entry = self._managed.get(operation_id)
@@ -430,19 +445,12 @@ class RdsTunnelService:
             context = context or OperationContext(operation_id=operation_id)
             context.raise_if_cancelled()
             context.report("stopping", "rds.tunnel.stop", target=tunnel.name)
-            try:
-                managed = self._managed_runner.stop(operation_id)
-            finally:
-                self._managed.pop(operation_id, None)
-            port_released = not verify_port or self.local_port_available(tunnel.local_port)
-            if managed.error is not None:
-                raise managed.error
-            if self._pending_cleanup is not None:
-                self._pending_cleanup.clear_rds_cleanup(entry.cleanup)
-            if not port_released:
-                raise PluginExecutionError(
-                    "plugin.stop.failed", f"Local port {tunnel.local_port} remains in use"
-                )
+            managed = self._stop_managed(
+                runner,
+                operation_id,
+                entry.cleanup,
+                verify_port=tunnel.local_port if verify_port else None,
+            )
             context.report(
                 "stopped", "rds.tunnel.stopped", completed=1, total=1, target=tunnel.name
             )
@@ -456,6 +464,29 @@ class RdsTunnelService:
                 metadata={"reason": reason.value} if reason is not None else None,
             )
             return self._handle(tunnel, managed, TunnelOwner.GUI, reason=reason)
+
+    def _stop_managed(
+        self,
+        runner: ManagedSsmSessionRunner,
+        operation_id: str,
+        cleanup: PendingRdsCleanup | None,
+        *,
+        verify_port: int | None = None,
+    ) -> ManagedSsmSession:
+        try:
+            managed = runner.stop(operation_id)
+        finally:
+            self._managed.pop(operation_id, None)
+        port_released = verify_port is None or self.local_port_available(verify_port)
+        if managed.error is not None:
+            raise managed.error
+        if cleanup is not None and self._pending_cleanup is not None:
+            self._pending_cleanup.clear_rds_cleanup(cleanup)
+        if not port_released:
+            raise PluginExecutionError(
+                "plugin.stop.failed", f"Local port {verify_port} remains in use"
+            )
+        return managed
 
     def stop_all(self, profile_id: int | None = None) -> list[TunnelHandle]:
         with self._managed_lock:

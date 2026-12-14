@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from threading import RLock
 
 from aws_connect.application.activity_log_service import ActivityLogService, record_success
@@ -26,6 +26,23 @@ from aws_connect.domain.s3_location import S3Location
 MULTIPART_THRESHOLD = 16 * 1024 * 1024
 MULTIPART_PART_SIZE = 8 * 1024 * 1024
 MAX_CONCURRENCY = 1
+
+
+def _windows_download_component(name: str) -> str:
+    # Win32 can discard edge spaces and trailing periods when creating files.
+    # Escape literal percent signs to keep encoded names distinct from existing key text.
+    body = name.rstrip(" .")
+    stem = body.lstrip(" ")
+    leading = "%20" * (len(body) - len(stem))
+    trailing = "".join("%20" if char == " " else "%2E" for char in name[len(body) :])
+    component = leading + stem.replace("%", "%25") + trailing
+    if PureWindowsPath(component).is_reserved() or any(
+        ord(char) < 32 or char in '<>:"|?*' for char in component
+    ):
+        raise ConfigurationError(
+            "s3.download.key.invalid", "S3 object key contains an unsupported Windows filename"
+        )
+    return component
 
 
 class UploadConflictPolicy(StrEnum):
@@ -373,13 +390,10 @@ class S3Service:
         selected = self._profiles.resolve(profile)
         credentials = self._sessions.require_credentials(selected.require_id())
         location = S3Location(None, selected.require_id(), "direct", bucket, "")
-        normalized_key = key.strip()
-        if not normalized_key or normalized_key.endswith("/"):
+        if not key or key.endswith("/"):
             raise ConfigurationError("s3.delete.object.required", "Select one non-prefix S3 object")
         try:
-            self._gateway.delete_object(
-                credentials, selected.region, location.bucket, normalized_key
-            )
+            self._gateway.delete_object(credentials, selected.region, location.bucket, key)
         except ApplicationError as error:
             if self._activity_logs is not None:
                 record_failure(
@@ -387,7 +401,7 @@ class S3Service:
                     "s3",
                     "delete_object",
                     error,
-                    target=normalized_key,
+                    target=key,
                     profile_id=selected.require_id(),
                     region=selected.region,
                     metadata={"bucket": location.bucket},
@@ -397,7 +411,7 @@ class S3Service:
             self._activity_logs,
             "s3",
             "delete_object",
-            target=normalized_key,
+            target=key,
             profile_id=selected.require_id(),
             region=selected.region,
             metadata={"bucket": location.bucket},
@@ -416,22 +430,19 @@ class S3Service:
         selected = self._profiles.resolve(profile)
         credentials = self._sessions.require_credentials(selected.require_id())
         location = S3Location(None, selected.require_id(), "direct", bucket, "")
-        normalized_key = key.strip()
         target = destination.expanduser().resolve()
-        if not normalized_key or normalized_key.endswith("/"):
+        if not key or key.endswith("/"):
             raise ConfigurationError("s3.download.object.required", "Select one S3 object")
         if not target.parent.is_dir():
             raise ConfigurationError(
                 "s3.download.destination.invalid", "Download directory does not exist"
             )
-        self._gateway.download_file(
-            credentials, selected.region, location.bucket, normalized_key, target
-        )
+        self._gateway.download_file(credentials, selected.region, location.bucket, key, target)
         record_success(
             self._activity_logs,
             "s3",
             "download",
-            target=normalized_key,
+            target=key,
             profile_id=selected.require_id(),
             region=selected.region,
         )
@@ -480,19 +491,21 @@ class S3Service:
         keys: set[str] = set()
         destinations: set[Path] = set()
         for candidate in expanded:
-            key = candidate.key.strip()
+            key = candidate.key
             if candidate.is_prefix or not key or key.endswith("/") or key in keys:
                 continue
             relative = PurePosixPath(key)
-            if relative.is_absolute() or ".." in relative.parts or "\\" in key:
+            if (
+                not relative.parts
+                or relative.is_absolute()
+                or ".." in relative.parts
+                or "\\" in key
+            ):
                 raise ConfigurationError(
                     "s3.download.key.invalid", "S3 object key cannot escape the destination folder"
                 )
-            target = (
-                root / relative.name
-                if candidate.key in direct_keys
-                else root.joinpath(*relative.parts)
-            ).resolve()
+            parts = (relative.name,) if key in direct_keys else relative.parts
+            target = root.joinpath(*(_windows_download_component(part) for part in parts)).resolve()
             if not target.is_relative_to(root):
                 raise ConfigurationError(
                     "s3.download.key.invalid", "S3 object key cannot escape the destination folder"

@@ -29,3 +29,19 @@
 ## Pre-push verification
 
 - `.venv/Scripts/python.exe -m pytest --no-cov -q -p no:cacheprovider` → 744 passed, 1 skipped. `detect-secrets scan` flagged no staged feature files, and `git diff --cached --check` passed.
+
+## 2026-12-14 P1 re-review fixes
+
+- S3 deletion and download preserve the exact object key, including whitespace. Batch download
+  encodes Windows filename edge spaces and periods and escapes literal percent signs to avoid
+  ambiguous local names. Tests cover similarly named objects, prefix expansion, and local paths.
+- GUI-managed RDS start publishes the running handle only after post-launch work succeeds. A
+  failure uses the same local process and SSM cleanup as explicit stop. The existing journal
+  retains written entries when termination cannot be confirmed for restart or reauthentication.
+- `.venv/Scripts/python.exe -m pytest tests/unit/application/test_s3_service.py tests/unit/application/test_rds_tunnel_service.py tests/adapter/gui/test_s3.py tests/adapter/gui/test_ec2_rds.py tests/adapter/cli/test_s3_cli.py tests/adapter/cli/test_rds_cli.py tests/adapter/test_error_mapper_completeness.py tests/adapter/test_log_catalog_completeness.py --no-cov -q -p no:cacheprovider -rs` → 160 passed, 1 skipped (Windows symlink privilege). The nine regression cases that failed before the fix now pass.
+- With `PYTHONPATH=src`, `./scripts/check.ps1` passed the documentation, Ruff, and architecture
+  stages, then stopped at the existing uv import-linter launcher error. Re-running the import
+  checker with `.venv/Scripts/python.exe -c 'from importlinter.cli import lint_imports; lint_imports()'`
+  passed both contracts. Scoped mypy and Bandit passed.
+- Next for distribution: rebuild the Setup and Portable ZIP. Live AWS termination verification
+  requires an approved non-production profile.

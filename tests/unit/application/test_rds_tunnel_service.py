@@ -157,6 +157,63 @@ def duration_service() -> tuple[RdsTunnelService, Mock, Mock]:
     return service, gateway, process
 
 
+@pytest.mark.parametrize("failure_stage", ["journal", "touch", "reload", "success_log"])
+def test_managed_start_rolls_back_after_post_launch_failure(failure_stage: str) -> None:
+    service, gateway, process = duration_service()
+    journal = Mock()
+    service._pending_cleanup = journal
+    failure = ConfigurationError("rds.test.persistence", "test write failure")
+    if failure_stage == "journal":
+        journal.remember_rds_cleanup.side_effect = failure
+    elif failure_stage == "touch":
+        service._store.touch_tunnel.side_effect = failure
+    elif failure_stage == "reload":
+        service._saved.show.side_effect = [tunnel(), failure]
+    else:
+
+        def record(**fields: object) -> None:
+            if fields["message_code"] == "rds.start.completed":
+                raise failure
+
+        service._activity_logs.record.side_effect = record
+
+    with pytest.raises(ConfigurationError) as error:
+        service.start_managed(StartTunnelRequest(4, 7))
+
+    assert error.value is failure
+    process.terminate.assert_called_once()
+    process.wait.assert_called_once_with(timeout=5)
+    gateway.end_session.assert_called_once()
+    journal.remember_rds_cleanup.assert_called_once_with(pending("ssm-test"))
+    if failure_stage == "journal":
+        journal.clear_rds_cleanup.assert_not_called()
+    else:
+        journal.clear_rds_cleanup.assert_called_once_with(pending("ssm-test"))
+    assert service.active_tunnels() == []
+
+
+def test_managed_start_rolls_back_locally_and_retains_unconfirmed_remote_cleanup() -> None:
+    service, gateway, process = duration_service()
+    journal = Mock()
+    service._pending_cleanup = journal
+    failure = ConfigurationError("rds.test.persistence", "test write failure")
+    service._store.touch_tunnel.side_effect = failure
+    gateway.end_session.side_effect = PluginExecutionError(
+        "aws.end_session.failed", "termination could not be confirmed"
+    )
+
+    with pytest.raises(PluginExecutionError, match="rds.tunnel.start.cleanup_failed") as error:
+        service.start_managed(StartTunnelRequest(4, 7))
+
+    assert error.value.__cause__ is failure
+    process.terminate.assert_called_once()
+    process.wait.assert_called_once_with(timeout=5)
+    gateway.end_session.assert_called_once()
+    journal.remember_rds_cleanup.assert_called_once_with(pending("ssm-test"))
+    journal.clear_rds_cleanup.assert_not_called()
+    assert service.active_tunnels() == []
+
+
 def test_expiry_boundary_reconnect_and_once_only_cleanup() -> None:
     service, gateway, process = duration_service()
     started_at = service._clock.now.return_value

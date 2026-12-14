@@ -137,31 +137,30 @@ def test_optional_bucket_catalog_is_independent_from_object_browsing() -> None:
     gateway.list_objects.assert_not_called()
 
 
-def test_delete_object_rejects_prefix_and_delegates_one_exact_key() -> None:
+@pytest.mark.parametrize("key", ["reports/file.txt", "reports/ file.txt ", "reports/folder/ "])
+def test_delete_object_rejects_prefix_and_delegates_one_exact_key(key: str) -> None:
     _locations, service, _store, gateway = _services()
 
-    service.delete_object("test-upload-bucket", "reports/file.txt", "dev")
+    service.delete_object("test-upload-bucket", key, "dev")
 
     gateway.delete_object.assert_called_once()
     assert gateway.delete_object.call_args.args[2:] == (
         "test-upload-bucket",
-        "reports/file.txt",
+        key,
     )
     with pytest.raises(ConfigurationError, match="s3.delete.object.required"):
         service.delete_object("test-upload-bucket", "reports/", "dev")
 
 
-def test_download_object_validates_target_and_delegates_exact_key(tmp_path: Path) -> None:
+@pytest.mark.parametrize("key", ["reports/report.txt", " reports/report.txt "])
+def test_download_object_validates_target_and_delegates_exact_key(tmp_path: Path, key: str) -> None:
     _locations, service, _store, gateway = _services()
     destination = tmp_path / "report.txt"
 
-    assert (
-        service.download_object("test-upload-bucket", "reports/report.txt", destination, "dev")
-        == destination
-    )
+    assert service.download_object("test-upload-bucket", key, destination, "dev") == destination
     assert gateway.download_file.call_args.args[2:] == (
         "test-upload-bucket",
-        "reports/report.txt",
+        key,
         destination,
     )
     with pytest.raises(ConfigurationError, match="s3.download.object.required"):
@@ -177,14 +176,14 @@ def test_prepare_download_expands_mixed_files_and_prefixes_and_deduplicates_keys
     gateway.list_objects_recursive.return_value = [
         S3Object("reports/", 0, None, True),
         direct,
-        S3Object("reports/nested/b.txt", 4, None),
+        S3Object("reports/nested /b.txt ", 4, None),
     ]
 
     plan = service.prepare_download([direct, prefix], tmp_path, "test-upload-bucket", "dev")
 
     assert [(item.key, item.destination) for item in plan.items] == [
         ("reports/a.txt", tmp_path / "a.txt"),
-        ("reports/nested/b.txt", tmp_path / "reports" / "nested" / "b.txt"),
+        ("reports/nested /b.txt ", tmp_path / "reports" / "nested%20" / "b.txt%20"),
     ]
     gateway.list_objects_recursive.assert_called_once()
 
@@ -194,6 +193,7 @@ def test_prepare_download_expands_mixed_files_and_prefixes_and_deduplicates_keys
     [
         ([], "s3.download.selection.required"),
         ([S3Object("../escape.txt", 1, None)], "s3.download.key.invalid"),
+        ([S3Object("reports/a.txt:stream", 1, None)], "s3.download.key.invalid"),
         (
             [S3Object("reports/a.txt", 1, None), S3Object("reports//a.txt", 1, None)],
             "s3.download.destination.duplicate",
@@ -207,6 +207,39 @@ def test_prepare_download_rejects_empty_traversal_and_local_destination_duplicat
 
     with pytest.raises(ConfigurationError, match=code):
         service.prepare_download(selected, tmp_path, "test-upload-bucket", "dev")
+
+
+def test_download_keeps_whitespace_keys_and_saves_distinct_windows_names(tmp_path: Path) -> None:
+    _locations, service, _store, gateway = _services()
+    names = {
+        "report.txt": "report.txt",
+        "report.txt ": "report.txt%20",
+        " report.txt": "%20report.txt",
+        "report.txt%20": "report.txt%2520",
+        "report.txt. ": "report.txt%2E%20",
+        " ": "%20",
+    }
+
+    def download(
+        _credentials: PlainCredentials,
+        _region: str,
+        _bucket: str,
+        key: str,
+        destination: Path,
+        *_callbacks: object,
+        **_options: object,
+    ) -> None:
+        destination.write_text(key, encoding="utf-8")
+
+    gateway.download_file.side_effect = download
+    plan = service.prepare_download(
+        [S3Object(key, len(key), None) for key in names], tmp_path, "test-upload-bucket", "dev"
+    )
+
+    result = service.download(plan, OperationContext())
+
+    assert result.downloaded == tuple(tmp_path / name for name in names.values())
+    assert all((tmp_path / name).read_text(encoding="utf-8") == key for key, name in names.items())
 
 
 def test_download_reports_serial_progress_and_preserves_partial_failure(tmp_path: Path) -> None:

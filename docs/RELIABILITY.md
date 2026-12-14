@@ -37,6 +37,9 @@
   records stop metadata `reason=max_duration`; cleanup failures retain their typed errors.
 - Check local port availability before starting the Session Manager Plugin.
 - On cancel, failure, or normal exit, owned plugin processes and SSM sessions are cleaned up.
+- If a GUI-managed RDS start fails after launching the plugin, stop the owned process and end
+  the SSM session before returning the error. Keep the pending cleanup record when termination
+  cannot be confirmed so the existing recovery path can retry it.
 - A managed SSM runner retains temporary credentials only while its process is running. Launch or
   progress-observer failure reclaims the process and AWS session; poll, natural exit, explicit stop,
   and `EndSession` failure return one terminal snapshot and then remove all owned state. When more
@@ -79,6 +82,9 @@
   preserves relative paths, and rejects destination traversal before transfer. Each file uses a
   uniquely named adjacent temporary file, commits only after GetObject succeeds, and
   removes partial files on failure or cancellation.
+- S3 deletion and downloads use the exact selected object key. For local batch download paths,
+  encode leading and trailing ASCII spaces as `%20`, trailing periods as `%2E`, and literal
+  percent signs as `%25` so these names remain distinct on Windows.
 - Correlation IDs connect user-visible errors and masked diagnostic logs.
 - Log destination and level are versioned SQLite settings shared by GUI and CLI. Reconfiguration
   must install the new rotating handler successfully before the setting is committed, so an

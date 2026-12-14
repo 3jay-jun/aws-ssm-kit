@@ -676,6 +676,10 @@ _MESSAGES: dict[str, tuple[str, str]] = {
         "실행 중인 RDS 연결을 찾을 수 없습니다",
         "연결 상태를 새로고침하고 종료 여부를 확인하세요.",
     ),
+    "rds.tunnel.start.cleanup_failed": (
+        "RDS 연결 실패 후 세션 정리를 확인하지 못했습니다",
+        "작업 기록을 확인하고 AWS Session Manager에서 남은 세션이 있는지 확인하세요.",
+    ),
     "rds.tunnel.target_required": (
         "중계할 EC2 인스턴스가 필요합니다",
         "접속 가능한 중계 인스턴스를 선택하세요.",
@@ -813,8 +817,8 @@ _MESSAGES: dict[str, tuple[str, str]] = {
         "저장 폴더의 쓰기 권한과 디스크 공간을 확인하세요.",
     ),
     "s3.download.key.invalid": (
-        "다운로드할 파일 경로가 올바르지 않습니다",
-        "목록을 새로고침하고 파일을 다시 선택하세요.",
+        "Windows에 저장할 수 없는 다운로드 경로입니다",
+        "S3 객체의 파일과 상위 폴더 이름을 확인하세요.",
     ),
     "s3.download.selection.empty": (
         "선택한 위치에 다운로드할 파일이 없습니다",
