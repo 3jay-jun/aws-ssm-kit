@@ -18,6 +18,7 @@ from aws_connect.application.operations import (
 )
 from aws_connect.bootstrap import (
     ApplicationServices,
+    build_app_update_service,
     build_application_services,
     build_doctor_service,
     build_winfsp_runtime_service,
@@ -79,6 +80,10 @@ def build_parser() -> argparse.ArgumentParser:
     runtime.add_argument("action", choices=("inspect", "install"))
     runtime.add_argument("--confirm-replace", action="store_true")
     runtime.add_argument("--output", choices=("json",), default="json")
+    update = subparsers.add_parser("update", help="Check official application updates")
+    update.add_argument("action", choices=("check",))
+    update.add_argument("--include-prereleases", action="store_true")
+    update.add_argument("--output", choices=("json",), default="json")
     dashboard = subparsers.add_parser("dashboard", help="Read-only dashboard permission checks")
     dashboard.add_argument("--profile", type=int, required=True)
     _output(dashboard)
@@ -274,6 +279,25 @@ def main(
 
     _configure_utf8_stdio()
     args = build_parser().parse_args(argv)
+    if args.command == "update":
+        try:
+            updater = build_app_update_service()
+            release = updater.check(include_prereleases=args.include_prereleases)
+            print(
+                json.dumps(
+                    {
+                        "current_version": updater.version,
+                        "installed": updater.installed,
+                        "update": asdict(release) if release else None,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        except ApplicationError as error:
+            mapped = map_error(error)
+            print(json.dumps(mapped.payload, ensure_ascii=False), file=sys.stderr)
+            return mapped.exit_code
     if args.command == "runtime":
         try:
             runtime_service = build_winfsp_runtime_service()

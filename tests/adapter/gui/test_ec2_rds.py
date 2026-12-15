@@ -1001,6 +1001,42 @@ def test_full_exit_continues_after_rds_cleanup_failure() -> None:
     assert window.error_dialog is None
 
 
+@pytest.mark.parametrize("cleanup_succeeds", [True, False])
+def test_update_handoff_requires_successful_connection_cleanup(cleanup_succeeds: bool) -> None:
+    app = _app()
+    tunnels = Mock()
+    tunnels.active_tunnels.return_value = []
+    if not cleanup_succeeds:
+        tunnels.stop_all.side_effect = PluginExecutionError("session.end.failed", "cleanup failed")
+    window = MainWindow(
+        Mock(),
+        Mock(),
+        Mock(),
+        Mock(),
+        Mock(),
+        tunnels,
+        connection_lifecycle=Mock(),
+        task_runner=ImmediateRunner(),
+        auto_start=False,
+    )
+    window.show()
+    finished = QSignalSpy(window.shutdown_finished)
+    setup = Mock()
+
+    window.request_quit(start_setup=setup)
+    app.processEvents()
+
+    tunnels.stop_all.assert_called_once_with()
+    if cleanup_succeeds:
+        setup.assert_called_once_with()
+        assert finished.count() == 1 and window.isHidden()
+    else:
+        setup.assert_not_called()
+        assert finished.count() == 0 and window.isVisible()
+        assert window.rds_page is not None and window.rds_page.isEnabled()
+    window.deleteLater()
+
+
 def test_rds_endpoint_catalog_selects_host_and_port_without_expanding_editor() -> None:
     _app()
     saved = FakeSavedSessions()

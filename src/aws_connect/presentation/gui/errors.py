@@ -92,6 +92,42 @@ def mapped_error_types_for_gui() -> frozenset[type[ApplicationError]]:
 
 
 _MESSAGES: dict[str, tuple[str, str]] = {
+    "update.version.invalid": (
+        "앱 버전을 확인할 수 없습니다",
+        "현재 설치 버전을 확인하고 더 최신인 릴리스로 다시 시도하세요.",
+    ),
+    "update.setup.unavailable": (
+        "앱에서 받을 수 있는 설치본이 없습니다",
+        "공식 릴리스에서 사용 중인 배포 형식의 파일을 확인하세요.",
+    ),
+    "update.source.invalid": (
+        "공식 릴리스 정보를 확인할 수 없습니다",
+        "공식 릴리스 페이지를 확인하거나 잠시 후 다시 시도하세요.",
+    ),
+    "update.network.failed": (
+        "GitHub에 연결하지 못했습니다",
+        "네트워크 연결을 확인하고 다시 시도하세요.",
+    ),
+    "update.integrity.invalid": (
+        "설치 파일의 무결성 검증에 실패했습니다",
+        "파일을 다시 다운로드하세요.",
+    ),
+    "update.signature.invalid": (
+        "설치 파일의 게시자 서명을 확인하지 못했습니다",
+        "공식 릴리스에서 게시자가 확인된 설치본을 사용하세요.",
+    ),
+    "update.storage.failed": (
+        "업데이트 파일을 준비할 수 없습니다",
+        "사용자 데이터 폴더의 쓰기 권한과 디스크 공간을 확인하세요.",
+    ),
+    "update.launch.failed": (
+        "Windows 설치 프로그램을 열 수 없습니다",
+        "기존 설치 창과 관리자 권한을 확인한 뒤 다시 시도하세요.",
+    ),
+    "update.launch.cancelled": (
+        "설치 시작을 취소했습니다",
+        "설치할 준비가 되면 업데이트를 다시 실행하세요.",
+    ),
     "runtime.winfsp.unsupported": (
         "WinFsp 버전을 확인하세요",
         "지원하는 WinFsp 2.x 설치 상태를 확인하세요.",

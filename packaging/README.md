@@ -140,8 +140,28 @@ warns after 15 minutes and continues observing the same operation; CLI waits for
 result so payload locks are retained. Complete quit is deferred while GUI observes installation.
 
 Inno Setup 6.7.3 is checksum/signature pinned; review its commercial usage guidance at
-[Inno Setup](https://jrsoftware.org/isinfo.php). The app/Setup itself is currently unsigned;
-the upstream WinFsp MSI signature is verified before execution.
+[Inno Setup](https://jrsoftware.org/isinfo.php). The upstream WinFsp MSI signature is verified
+before execution.
+
+### Application upgrade and publisher signing
+
+Setup detects its registered installation and shows the old and new versions. Updating or
+reinstalling uses the registered directory and keeps user data in the existing per-user data
+directory. Setup refuses a downgrade and still checks for running processes before replacement.
+The upgrade leaves shared WinFsp and shortcut choices alone.
+
+The app's update command defaults to stable GitHub releases. Users can include prereleases for
+the current check. Portable users download their ZIP from the release page. Installed users can
+download Setup, and installations with a pinned publisher can open a verified Setup after app
+connection cleanup.
+
+For an in-app-install-capable production build, provision the approved code-signing certificate
+with its private key in `Cert:\CurrentUser\My`. Pass its certificate thumbprint to the existing
+package build via `-UpdatePublisherThumbprint`. The package contains only the public certificate's
+SHA-256 pin. Run `build-installer.ps1` with Windows SDK SignTool on PATH or use `-SignToolPath`.
+The build signs and timestamps Setup before computing its release checksum and fails if the
+signature or publisher does not match the pin. Builds produced without that parameter can check
+and download updates and show the release page, while in-app Setup launch requires the pin.
 
 ### Candidates and verified publication
 

@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
 
 from aws_connect import APPLICATION_NAME
 from aws_connect.application.activity_log_service import ActivityLogService
+from aws_connect.application.app_updates import AppUpdateService, DownloadedUpdate
 from aws_connect.application.authenticated_operation import AuthenticatedOperationCoordinator
 from aws_connect.application.authentication_service import (
     AuthenticationService,
@@ -78,6 +79,7 @@ from aws_connect.domain.aws_profile import (
     is_long_session_duration,
 )
 from aws_connect.domain.errors import ApplicationError, ConfigurationError
+from aws_connect.presentation.gui.app_updates import AppUpdateDialog
 from aws_connect.presentation.gui.dashboard import DashboardPage
 from aws_connect.presentation.gui.ec2_rds import Ec2Page, RdsPage
 from aws_connect.presentation.gui.errors import (
@@ -709,6 +711,7 @@ class MainWindow(QMainWindow):
         rds_endpoints: RdsEndpointService | None = None,
         *,
         connection_lifecycle: ProfileConnectionLifecycleService,
+        app_updates: AppUpdateService | None = None,
         dashboard: DashboardService | None = None,
         s3_drives: S3DriveService | None = None,
         winfsp_runtime: WinFspRuntimeService | None = None,
@@ -741,6 +744,12 @@ class MainWindow(QMainWindow):
         self._rds_endpoints = rds_endpoints
         self._authenticated_operations = authenticated_operations
         self._runner = task_runner or GuiTaskRunner()
+        self._app_updates = app_updates
+        self._update_dialog = (
+            AppUpdateDialog(app_updates, self._runner, self._install_update, self)
+            if app_updates is not None
+            else None
+        )
         self._mfa_code_provider = mfa_code_provider or MfaDialog.request
         self._delete_confirmation = delete_confirmation or _confirm_profile_delete
         self._active_delete_confirmation = (
@@ -1044,6 +1053,11 @@ class MainWindow(QMainWindow):
             lambda _checked=False: self.pages.setCurrentIndex(PAGE_ACTIVITY)
         )
         layout.addWidget(logs_button)
+        if self._update_dialog is not None:
+            update_button = QPushButton("프로그램 업데이트")
+            update_button.setObjectName("nav_app_update")
+            update_button.clicked.connect(self._update_dialog.open)
+            layout.addWidget(update_button)
 
         self._navigation_group = group
         self.pages.currentChanged.connect(self._sync_navigation)
@@ -1686,7 +1700,12 @@ class MainWindow(QMainWindow):
         active_window.raise_()
         active_window.activateWindow()
 
-    def request_quit(self) -> None:
+    def _install_update(self, download: DownloadedUpdate) -> None:
+        if self._app_updates is not None:
+            updater = self._app_updates
+            self.request_quit(start_setup=lambda: updater.launch(download))
+
+    def request_quit(self, *, start_setup: Callable[[], None] | None = None) -> None:
         if self._closing:
             return
         if any(
@@ -1697,8 +1716,10 @@ class MainWindow(QMainWindow):
             self._notify("WinFsp 설치를 관측 중입니다. 설치 완료 후 완전 종료해 주세요.")
             return
         self._closing = True
+        if self._update_dialog is not None:
+            self._update_dialog.cancel_download()
         progress = QProgressDialog("연결 정리 중…", "", 0, 0, self)
-        progress.setWindowTitle("프로그램 종료")
+        progress.setWindowTitle("업데이트 준비" if start_setup is not None else "프로그램 종료")
         progress.setWindowModality(Qt.WindowModality.ApplicationModal)
         progress.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
         progress.setCancelButton(None)
@@ -1711,7 +1732,7 @@ class MainWindow(QMainWindow):
             self.close()
             self.shutdown_finished.emit()
 
-        def finish() -> None:
+        def finish(_value: object = None) -> None:
             self._allow_close = True
             if self._tray is not None:
                 self._tray.hide()
@@ -1721,14 +1742,30 @@ class MainWindow(QMainWindow):
             self._closing = False
             progress.close()
             progress.deleteLater()
+            if start_setup is not None:
+                if self.s3_drives_page is not None:
+                    self.s3_drives_page.resume_after_shutdown()
+                if self.s3_page is not None:
+                    self.s3_page.resume_after_shutdown()
+                if self.rds_page is not None:
+                    self.rds_page.resume_after_shutdown()
             self.show_main_window()
             self._show_error(error)
 
-        def stop_tunnels() -> None:
-            if self.rds_page is None:
+        def ready() -> None:
+            if start_setup is None:
                 finish()
             else:
-                self.rds_page.shutdown(finish)
+                progress.setLabelText("서명을 다시 확인하고 설치 프로그램을 여는 중…")
+                self._runner.submit(start_setup, finish, failed)
+
+        def stop_tunnels() -> None:
+            if self.rds_page is None:
+                ready()
+            elif start_setup is not None:
+                self.rds_page.shutdown(ready, failed)
+            else:
+                self.rds_page.shutdown(ready)
 
         def stop_transfers() -> None:
             if self.s3_page is None:

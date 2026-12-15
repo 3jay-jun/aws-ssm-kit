@@ -1410,6 +1410,9 @@ class S3Page(QWidget):
         for callback in callbacks:
             callback()
 
+    def resume_after_shutdown(self) -> None:
+        self._closing = False
+
     def dragEnterEvent(self, event: Any) -> None:  # noqa: N802
         if event.mimeData().hasUrls() and any(url.isLocalFile() for url in event.mimeData().urls()):
             event.acceptProposedAction()

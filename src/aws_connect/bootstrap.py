@@ -5,9 +5,11 @@ from __future__ import annotations
 import os
 import sys
 from dataclasses import dataclass
+from importlib import metadata
 from pathlib import Path
 
 from aws_connect.application.activity_log_service import ActivityLogService
+from aws_connect.application.app_updates import AppUpdateService
 from aws_connect.application.authenticated_operation import AuthenticatedOperationCoordinator
 from aws_connect.application.authentication_service import (
     AuthenticationService,
@@ -50,6 +52,7 @@ from aws_connect.infrastructure.clock import SystemClock
 from aws_connect.infrastructure.data_protection import WindowsDpapiProtector
 from aws_connect.infrastructure.diagnostic_logs import MaskedDiagnosticLogExporter
 from aws_connect.infrastructure.execution_log_masking import MaskedExecutionLogSanitizer
+from aws_connect.infrastructure.github_updates import GitHubUpdateSource
 from aws_connect.infrastructure.local_port_checker import SocketLocalPortChecker
 from aws_connect.infrastructure.logging_setup import RotatingLogConfigurator
 from aws_connect.infrastructure.managed_logs import (
@@ -61,6 +64,11 @@ from aws_connect.infrastructure.rclone_drive_mount import RcloneDriveMount
 from aws_connect.infrastructure.runtime_diagnostics import LocalRuntimeDiagnosticProbe
 from aws_connect.infrastructure.session_manager_plugin import SessionManagerPlugin
 from aws_connect.infrastructure.sqlite_profile_store import SqliteProfileStore
+from aws_connect.infrastructure.windows_app_update import (
+    INSTALL_MARKER_FILENAME,
+    PUBLISHER_PIN_FILENAME,
+    WindowsAppUpdate,
+)
 from aws_connect.infrastructure.winfsp_installer import WINFSP_ARTIFACT, WindowsWinFspInstaller
 
 
@@ -125,6 +133,28 @@ def build_winfsp_runtime_service() -> WinFspRuntimeService:
             application_directory() / "prerequisites" / WINFSP_ARTIFACT,
             user_data_directory() / "runtime",
         )
+    )
+
+
+def build_app_update_service() -> AppUpdateService:
+    """Compose release/update adapters independently of the AWS and profile stores."""
+    root = application_directory()
+    frozen = bool(getattr(sys, "frozen", False))
+    try:
+        version = (
+            (root / "VERSION.txt").read_text(encoding="ascii").strip()
+            if frozen
+            else metadata.version("aws-connect")
+        )
+    except (OSError, UnicodeError, metadata.PackageNotFoundError):
+        version = ""
+    return AppUpdateService(
+        version,
+        installed=frozen and (root / INSTALL_MARKER_FILENAME).is_file(),
+        source=GitHubUpdateSource(),
+        installer=WindowsAppUpdate(
+            user_data_directory() / "updates", root / PUBLISHER_PIN_FILENAME
+        ),
     )
 
 

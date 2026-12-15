@@ -1972,19 +1972,28 @@ class RdsPage(QWidget):
         self._place_editor_actions(outside_scroll=compact)
         super().resizeEvent(event)
 
-    def shutdown(self, completed: Callable[[], None]) -> None:
+    def shutdown(
+        self,
+        completed: Callable[[], None],
+        failed: Callable[[ApplicationError], None] | None = None,
+    ) -> None:
         self._shutdown_requested = True
         self.setEnabled(False)
         self._poll_timer.stop()
         # A start already in flight must register its owned session before stop_all snapshots it.
         if self._starting or self._connection_busy:
-            QTimer.singleShot(50, lambda: self.shutdown(completed))
+            QTimer.singleShot(50, lambda: self.shutdown(completed, failed))
             return
         self._runner.submit(
             self._tunnels.stop_all,
             lambda _value: completed(),
-            lambda error: self._shutdown_failed(error, completed),
+            failed or (lambda error: self._shutdown_failed(error, completed)),
         )
+
+    def resume_after_shutdown(self) -> None:
+        self._shutdown_requested = False
+        self.setEnabled(True)
+        self.refresh_active()
 
     def _shutdown_failed(self, error: ApplicationError, completed: Callable[[], None]) -> None:
         self.error_raised.emit(error)

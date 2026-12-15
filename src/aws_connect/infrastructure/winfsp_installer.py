@@ -13,6 +13,7 @@ from typing import Any
 
 from aws_connect.application.winfsp_runtime import RuntimeState, WinFspStatus
 from aws_connect.domain.errors import ConfigurationError
+from aws_connect.infrastructure.windows_file_lock import open_read_locked
 
 RUNTIME_SPEC: dict[str, Any] = {
     "version": "2.1.25156",
@@ -48,7 +49,9 @@ def powershell(script: str, *, input_text: str = "") -> str:
                 "-NonInteractive",
                 "-Command",
                 "[Console]::InputEncoding=[Text.Encoding]::UTF8; "
-                "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + script,
+                "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+                "$env:PSModulePath=Join-Path $PSHOME 'Modules'; "
+                "$ErrorActionPreference='Stop'; " + script,
             ],
             input=input_text,
             capture_output=True,
@@ -246,20 +249,10 @@ class WindowsWinFspInstaller:
         if powershell("if (Get-Process rclone -ErrorAction SilentlyContinue) {'busy'}") == "busy":
             return 1618
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.CreateFileW.argtypes = [
-            wintypes.LPCWSTR,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            ctypes.c_void_p,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.HANDLE,
-        ]
-        kernel.CreateFileW.restype = wintypes.HANDLE
-        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-        handle = kernel.CreateFileW(str(self.payload.resolve()), 0x80000000, 1, None, 3, 0, None)
-        if handle == ctypes.c_void_p(-1).value:
-            raise _error("payload_missing")
+        try:
+            handle = open_read_locked(kernel, self.payload)
+        except OSError as error:
+            raise _error("payload_missing") from error
         try:
             with self.payload.open("rb") as stream:
                 if hashlib.file_digest(stream, "sha256").hexdigest() != WINFSP_SHA256:

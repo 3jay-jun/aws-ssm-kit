@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)] [string] $VendorDirectory,
     [string] $OutputDirectory,
     [string] $Version,
+    [string] $UpdatePublisherThumbprint,
     [switch] $AllowTestVendor
 )
 
@@ -153,6 +154,15 @@ if ($LASTEXITCODE -ne 0) {
     throw "Third-party notice generation failed with exit code $LASTEXITCODE."
 }
 Set-Content -LiteralPath (Join-Path $packageRoot "VERSION.txt") -Encoding ascii -Value $Version
+if ($UpdatePublisherThumbprint) {
+    if ($UpdatePublisherThumbprint -notmatch '^[0-9a-fA-F]{40}$') {
+        throw 'Use the code-signing certificate thumbprint from Cert:\CurrentUser\My.'
+    }
+    $publisher = Get-Item -LiteralPath "Cert:\CurrentUser\My\$UpdatePublisherThumbprint"
+    if (-not $publisher.HasPrivateKey) { throw 'The Setup signing certificate has no private key.' }
+    $publisherPin = $publisher.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256).ToLowerInvariant()
+    Set-Content -LiteralPath (Join-Path $packageRoot 'UPDATE-PUBLISHER.sha256') -Encoding ascii -Value $publisherPin
+}
 
 $payloadFiles = Get-ChildItem -LiteralPath $packageRoot -Recurse -File | Sort-Object FullName
 $fileRecords = foreach ($file in $payloadFiles) {

@@ -105,6 +105,19 @@
 - AWS after-call observers retain only service, action and Request ID, never response payloads. Only explicit permission codes produce PERMISSION; network/timeouts remain separate. Required IAM actions use API-to-permission mapping where names differ.
 - GUI detail copy uses only the sanitized DTO projection. Python diagnostic tracebacks remain available with central masking applied to formatted exception/stack text. No raw traceback is placed in SQLite.
 
+## Application updates
+
+- Release checks read the fixed public GitHub repository over HTTPS and send no AWS or
+  profile information. Setup downloads are bounded, use only approved GitHub download hosts,
+  and must match the release asset's SHA-256 and length.
+- The app launches Setup only if Windows reports a valid embedded Authenticode signature
+  and the certificate matches the SHA-256 pin packaged with the installed app. The file is
+  locked and verified again immediately before elevation. Signing private keys stay outside
+  the worktree and the application payload.
+- Unsigned builds can check and download, and users can visit the official release page.
+  The app cannot launch an unsigned or mismatched installer. Certificate rotation requires an
+  independently verified Setup to establish the new pin before subsequent in-app installs.
+
 ## WinFsp runtime installation (2026-10-13)
 
 Runtime commands accept no arbitrary executable, MSI path or download URL. Only the bundled payload

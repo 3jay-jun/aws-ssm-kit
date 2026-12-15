@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from aws_connect.application.app_updates import AppRelease, AppUpdateService, UpdateAsset
 from aws_connect.application.authentication_service import AuthenticationStatus
 from aws_connect.application.connection_lifecycle import ProfileConnections
 from aws_connect.application.operations import (
@@ -231,6 +232,7 @@ def _window(
     active_delete_confirmation=None,
     profile_clone_name_provider=None,
     s3_drives=None,
+    app_updates: AppUpdateService | None = None,
 ) -> tuple[MainWindow, FakeProfiles, FakeOperations]:
     _app()
     profiles = FakeProfiles()
@@ -250,9 +252,42 @@ def _window(
         profile_clone_name_provider=profile_clone_name_provider,
         connection_lifecycle=lifecycle,  # type: ignore[arg-type]
         s3_drives=s3_drives,
+        app_updates=app_updates,
         auto_start=auto_start,
     )
     return window, profiles, operations
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_update_navigation_offers_setup_only_to_installed_apps(installed: bool) -> None:
+    app = _app()
+    updater = Mock(version="1.0.5", installed=installed)
+    updater.check.return_value = AppRelease(
+        "1.0.6",
+        False,
+        "https://github.com/3jay-jun/aws-ssm-kit/releases/tag/v1.0.6",
+        "업데이트 변경사항",
+        UpdateAsset("Setup.exe", 100, "1" * 64),
+    )
+    window, _profiles, _operations = _window(auto_start=False, app_updates=updater)
+    window.show()
+    menu = window.findChild(QPushButton, "nav_app_update")
+    assert menu is not None
+
+    menu.click()
+    dialog = window._update_dialog
+    assert dialog is not None and dialog.isVisible()
+    dialog.preview.setChecked(True)
+    dialog.check_button.click()
+    app.processEvents()
+
+    updater.check.assert_called_once_with(include_prereleases=True)
+    assert dialog.notes.toPlainText() == "업데이트 변경사항"
+    assert dialog.release_button.isVisible()
+    assert dialog.download_button.isVisible() is installed
+    assert not dialog.install_button.isVisible()
+    dialog.reject()
+    window.deleteLater()
 
 
 class FakeConnectionLifecycle:

@@ -10,7 +10,11 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from aws_connect import APPLICATION_NAME
-from aws_connect.bootstrap import build_application_services, user_data_directory
+from aws_connect.bootstrap import (
+    build_app_update_service,
+    build_application_services,
+    user_data_directory,
+)
 from aws_connect.presentation.gui.icons import gui_icon
 from aws_connect.presentation.gui.typography import configure_gui_typography
 from aws_connect.presentation.gui.window import MainWindow
@@ -99,6 +103,7 @@ def _run_gui(app: QApplication, server: QLocalServer) -> int:
         s3_drives=services.s3_drives,
         winfsp_runtime=services.winfsp_runtime,
         connection_lifecycle=connection_lifecycle,
+        app_updates=build_app_update_service(),
     )
 
     def activate_existing_window() -> None:

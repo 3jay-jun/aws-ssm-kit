@@ -837,3 +837,8 @@ class S3DrivesPage(QWidget):
                 callback(error)
 
         self._runner.submit(self._service.shutdown, done, failed)
+
+    def resume_after_shutdown(self) -> None:
+        self._shutdown_error = None
+        self._timer.start()
+        self.refresh()
