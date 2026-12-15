@@ -87,7 +87,7 @@ QListWidget, QTableWidget { background: #ffffff; border: 0; gridline-color: tran
 QListWidget::item { padding: 13px; border-radius: 10px; }
 QListWidget::item:selected { background: #eff6ff; color: #172033; }
 QListWidget::item:focus { background: #eff6ff; }
-QListWidget#dashboard_active_tunnels::item { padding: 0; border-radius: 0; }
+QListWidget#dashboard_active_tunnels::item, QListWidget#active_tunnels::item { padding: 0; border-radius: 0; }
 QHeaderView::section { background: #ffffff; color: #526074; font-size: 12px; font-weight: 600; padding: 11px; border: 0; border-bottom: 1px solid #e5eaf1; }
 QTableWidget::item:selected { background: #eff6ff; color: #172033; }
 QTableWidget::item { padding: 11px; border-bottom: 1px solid #e5eaf1; }

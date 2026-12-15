@@ -45,3 +45,25 @@
   passed both contracts. Scoped mypy and Bandit passed.
 - Next for distribution: rebuild the Setup and Portable ZIP. Live AWS termination verification
   requires an approved non-production profile.
+
+## 2026-12-15 active tunnel and repeat upload follow-up
+
+- The earlier P1 cases were already closed. This follow-up prioritizes two remaining findings:
+  unintended replacement of an offline fixed RDS relay and recovery of a live S3 mount with
+  transfer errors and unflushed data.
+- Keep an offline fixed relay selected and preserve it when saving unrelated edits. Starting the
+  tunnel requires an explicitly selected online relay. Only render the all-profile active list
+  when it contains rows, with enough viewport height for the first row and no standalone heading.
+- Adding a previously completed or skipped source creates a new queue attempt at 0%. The row's
+  explicit re-upload action keeps the prior destination. Both paths run fresh preflight and still
+  require overwrite confirmation for an existing remote key. Progress and completion only mutate
+  the active sources.
+- The mount recovery action uses the existing authenticated-operation coordinator to refresh the
+  original profile before sending credentials to the existing mount's control channel. It does
+  not first disconnect the mount or discard its pending cache. The routine adds no ports,
+  processes, migrations, or credential storage.
+- Focused Qt/application tests passed (7 cases covering active row visibility, fixed relays,
+  JAR re-uploads, forced refresh, and mount recovery). The tests use fake AWS and rclone services.
+- With `UV_PROJECT_ENVIRONMENT=.venv-release-v105`, `./scripts/check.ps1` passed
+  (774 tests passed, 1 skipped, and critical branch coverage at 100%). Scoped
+  `git diff --check` passed. Windows distribution would require a new build.

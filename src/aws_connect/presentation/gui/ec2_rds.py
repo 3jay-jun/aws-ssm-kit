@@ -99,6 +99,9 @@ class ActiveTunnelRow(QWidget):
         layout.setContentsMargins(4, 2, 4, 2)
         label = QLabel(summary.display_text)
         label.setObjectName("active_tunnel_address")
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setToolTip(summary.display_text)
+        label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addWidget(label, 1)
         copy_button = QPushButton("주소 복사")
         copy_button.setAccessibleName(f"{summary.name} 로컬 주소 복사")
@@ -898,6 +901,7 @@ class RdsPage(QWidget):
         self._selected_id: int | None = None
         self._draft_visible = False
         self._relays_ready = False
+        self._unavailable_relay: str | None = None
         self._connection_busy = False
         self._save_before_start: SaveTunnelSessionRequest | None = None
         self._starting = False
@@ -1210,14 +1214,11 @@ class RdsPage(QWidget):
         self._actions_outside_scroll = False
         content.addWidget(self.editor_card, 1)
         root.addLayout(content, 1)
-        self.active_heading = QLabel("활성 터널 · 모든 프로필")
-        self.active_heading.setObjectName("section_title")
-        self.active_heading.hide()
-        root.addWidget(self.active_heading)
         self.active_list = QListWidget()
         self.active_list.setObjectName("active_tunnels")
+        self.active_list.setAccessibleName("활성 터널 · 모든 프로필")
+        self.active_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.active_list.hide()
-        self.active_list.setMaximumHeight(120)
         self.active_list.currentItemChanged.connect(self._active_selection_changed)
         root.addWidget(self.active_list)
         self.new_session(confirm_discard=False, add_draft=False)
@@ -1234,6 +1235,7 @@ class RdsPage(QWidget):
         self._saved.clear()
         self._active.clear()
         self._relays_ready = False
+        self._unavailable_relay = None
         self.relay.clear()
         self.host_catalog.clear()
         self.relay_status.setText("중계 EC2 목록을 불러오는 중입니다…")
@@ -1408,24 +1410,29 @@ class RdsPage(QWidget):
     def _relays_loaded(self, value: Any) -> None:
         current = self.relay.currentData()
         self.relay.clear()
+        self._unavailable_relay = None
         for target in value:
             self.relay.addItem(
                 f"{target.name or '이름 없음'} · {target.instance_id}", target.instance_id
             )
-        index = self.relay.findData(current)
-        if index >= 0:
-            self.relay.setCurrentIndex(index)
+        self._select_relay(current)
         self._relays_ready = True
-        self.relay.setEnabled(self.relay.count() > 0)
-        self.relay_status.setText(
-            ""
-            if self.relay.count() > 0
-            else "연결 가능한 중계 EC2가 없어 저장하거나 연결을 시작할 수 없습니다."
-        )
-        self.relay_status.setVisible(self.relay.count() == 0)
         if self._selected_id is None:
             self._editor_baseline = self._editor_values()
         self._sync_editor_actions()
+
+    def _select_relay(self, instance_id: str | None) -> None:
+        if self._unavailable_relay is not None and self._unavailable_relay != instance_id:
+            self.relay.removeItem(self.relay.findData(self._unavailable_relay))
+            self._unavailable_relay = None
+        if instance_id is None:
+            return
+        index = self.relay.findData(instance_id)
+        if index < 0:
+            self._unavailable_relay = instance_id
+            self.relay.addItem(f"{instance_id} · 연결 불가", instance_id)
+            index = self.relay.count() - 1
+        self.relay.setCurrentIndex(index)
 
     def new_session(self, *, confirm_discard: bool = True, add_draft: bool = True) -> None:
         if confirm_discard and self._is_editor_dirty() and not self._discard_confirmation(self):
@@ -1440,6 +1447,7 @@ class RdsPage(QWidget):
         self.host.clear()
         self.remote_port.setValue(3306)
         self.local_port.setValue(13306)
+        self._select_relay(None)
         self.session_duration.setCurrentIndex(
             self.session_duration.findData(DEFAULT_TUNNEL_SESSION_DURATION_HOURS)
         )
@@ -1481,10 +1489,7 @@ class RdsPage(QWidget):
             self.session_duration.findData(session.session_duration_hours)
         )
         self._sync_endpoint_catalog()
-        if session.target_instance_id:
-            index = self.relay.findData(session.target_instance_id)
-            if index >= 0:
-                self.relay.setCurrentIndex(index)
+        self._select_relay(session.target_instance_id)
         self._editor_baseline = self._editor_values()
         self._check_local_port()
         self._sync_editor_actions()
@@ -1630,7 +1635,7 @@ class RdsPage(QWidget):
         self.reload()
 
     def _save_request(self) -> SaveTunnelSessionRequest | None:
-        if self._profile_id is None or not self._relay_available():
+        if self._profile_id is None or not self._can_save_relay():
             return None
         relay = self.relay.currentData()
         return SaveTunnelSessionRequest(
@@ -1809,8 +1814,6 @@ class RdsPage(QWidget):
         }
         self._render_sessions()
         self.active_list.clear()
-        self.active_heading.setVisible(bool(all_active))
-        self.active_list.setVisible(bool(all_active))
         summaries: list[ActiveTunnelSummaryViewModel] = []
         for item in all_active:
             operation_id = item.handle.operation_id
@@ -1832,6 +1835,14 @@ class RdsPage(QWidget):
             row.setSizeHint(widget.sizeHint())
             self.active_list.setItemWidget(row, widget)
             summaries.append(summary)
+        if all_active:
+            rows_height = sum(
+                self.active_list.item(index).sizeHint().height()
+                for index in range(self.active_list.count())
+            )
+            frame_height = self.active_list.frameWidth() * 2
+            self.active_list.setFixedHeight(min(120, rows_height + frame_height))
+        self.active_list.setVisible(bool(all_active))
         if self.active_list.count() and self.active_list.currentRow() < 0:
             self.active_list.setCurrentRow(0)
         self.tunnels_changed.emit(summaries)
@@ -1896,7 +1907,11 @@ class RdsPage(QWidget):
 
         operation_id = self._selected_operation_id()
         if operation_id is None:
-            if self._port_available is not True or self._connection_busy:
+            if (
+                self._port_available is not True
+                or self._connection_busy
+                or not self._relay_available()
+            ):
                 return
             if self._is_editor_dirty():
                 request = self._save_request()
@@ -2018,8 +2033,16 @@ class RdsPage(QWidget):
         )
 
     def _relay_available(self) -> bool:
-        return (
-            self._relays_ready and self.relay.count() > 0 and self.relay.currentData() is not None
+        relay = self.relay.currentData()
+        return self._relays_ready and relay is not None and relay != self._unavailable_relay
+
+    def _can_save_relay(self) -> bool:
+        saved = self._saved.get(self._selected_id) if self._selected_id is not None else None
+        return self._relay_available() or (
+            self._relays_ready
+            and saved is not None
+            and saved.target_instance_id is not None
+            and self.relay.currentData() == saved.target_instance_id
         )
 
     def _sync_editor_actions(self) -> None:
@@ -2059,8 +2082,20 @@ class RdsPage(QWidget):
             self.session_duration,
         ):
             control.setEnabled(editable)
-        self.relay.setEnabled(editable and relay_available)
-        self.save_button.setEnabled(self._profile_id is not None and relay_available and editable)
+        online_choices = self.relay.count() > int(self._unavailable_relay is not None)
+        self.relay.setEnabled(editable and self._relays_ready and online_choices)
+        if self._relays_ready:
+            self.relay_status.setText(
+                "저장된 중계 EC2에 연결할 수 없습니다. 연결하려면 온라인 중계를 선택하세요."
+                if self.relay.currentData() is not None and not relay_available
+                else "연결 가능한 중계 EC2가 없어 저장하거나 연결을 시작할 수 없습니다."
+                if not online_choices
+                else ""
+            )
+            self.relay_status.setVisible(bool(self.relay_status.text()))
+        self.save_button.setEnabled(
+            self._profile_id is not None and self._can_save_relay() and editable
+        )
         self.delete_button.setEnabled((selected or self._draft_visible) and editable)
         self.rename_button.setEnabled(selected and not self._connection_busy)
         self.connection_button.setEnabled(

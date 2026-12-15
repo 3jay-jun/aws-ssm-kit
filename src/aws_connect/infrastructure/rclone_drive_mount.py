@@ -189,6 +189,7 @@ class RcloneDriveMount:
                         },
                     )
                     existing.error = ""
+                    existing.state = DriveState.CONNECTED
                     return
                 else:
                     self._release(drive, existing)

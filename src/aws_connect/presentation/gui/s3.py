@@ -60,6 +60,7 @@ from aws_connect.presentation.gui.s3_search import S3SearchDialog
 from aws_connect.presentation.gui.table_selection import add_check_all_header
 from aws_connect.presentation.gui.tasks import GuiTaskRunner, TaskHandle
 from aws_connect.presentation.gui.upload_sources import (
+    COMPLETED_UPLOAD_STATES,
     UploadQueueEntry,
     UploadSourceDialog,
     UploadSourcesList,
@@ -1054,13 +1055,15 @@ class S3Page(QWidget):
     def add_sources(self, values: Sequence[Path]) -> None:
         if self._upload_in_progress or self._preparing_upload:
             return
-        known = {value.expanduser().resolve() for value in self._selected_files}
         for value in values:
             source = Path(value).expanduser().resolve()
-            if source in known or not (source.is_file() or source.is_dir()):
+            if not (source.is_file() or source.is_dir()):
                 continue
-            known.add(source)
-            self._selected_files.append(source)
+            entry = self._queue.get(source)
+            if entry is None:
+                self._selected_files.append(source)
+            elif entry.state not in COMPLETED_UPLOAD_STATES:
+                continue
             self._queue[source] = UploadQueueEntry(source)
         self._render_sources()
 
@@ -1112,7 +1115,7 @@ class S3Page(QWidget):
             self.upload_sources.update_entry(
                 row, entry, self._upload_in_progress or self._preparing_upload
             )
-            hidden = (self._hide_completed and entry.state in {"성공", "무시"}) or (
+            hidden = (self._hide_completed and entry.state in COMPLETED_UPLOAD_STATES) or (
                 self._failed_only and entry.state != "실패"
             )
             self.upload_sources.setRowHidden(row, hidden)
@@ -1129,9 +1132,16 @@ class S3Page(QWidget):
         self.progress.setFormat(f"전체 진행률 %p% ({success + skipped}/{len(entries)})")
 
     def retry_source(self, source: Path) -> None:
+        if self._profile_id is None or self._upload_in_progress or self._preparing_upload:
+            return
         entry = self._queue.get(source)
-        if entry is not None and entry.state == "실패" and not self._upload_in_progress:
-            self.prepare_upload(source)
+        if entry is None:
+            return
+        if entry.state in COMPLETED_UPLOAD_STATES:
+            self._queue[source] = UploadQueueEntry(source, target=entry.target)
+        elif entry.state != "실패":
+            return
+        self.prepare_upload(source)
 
     def toggle_upload(self) -> None:
         if self._upload_in_progress:
@@ -1296,7 +1306,7 @@ class S3Page(QWidget):
             return
         if event.message_code.startswith("s3.upload.item."):
             for entry in self._queue.values():
-                if entry.target != event.target:
+                if entry.source not in self._active_sources or entry.target != event.target:
                     continue
                 suffix = event.message_code.rsplit(".", 1)[-1]
                 entry.state = {
@@ -1330,6 +1340,8 @@ class S3Page(QWidget):
         self._upload_task = None
         if self._upload_generation == self._profile_generation:
             for entry in self._queue.values():
+                if entry.source not in self._active_sources:
+                    continue
                 if entry.target in summary.uploaded:
                     entry.state, entry.percent = "성공", 100
                 elif entry.target in summary.skipped:

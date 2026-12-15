@@ -490,6 +490,8 @@ def test_rds_crud_start_stop_and_dashboard_projection_share_application_dtos() -
     page.tunnels_changed.connect(lambda value: summaries.append(value))
     page.set_profile(1)
     page.session_list.setCurrentRow(0)
+    page.resize(1024, 720)
+    page.show()
     assert page.connection_button.text() == ""
     assert page.connection_button.toolTip() == "연결 시작"
     assert page.connection_button.accessibleName() == "연결 시작"
@@ -499,6 +501,10 @@ def test_rds_crud_start_stop_and_dashboard_projection_share_application_dtos() -
     assert tunnels.start_calls == [StartTunnelRequest(3, 1, "i-0123456789abcdef0")]
     active_row = page.active_list.itemWidget(page.active_list.item(0))
     assert active_row is not None
+    app.processEvents()
+    label = active_row.findChild(QLabel, "active_tunnel_address")
+    assert label is not None and label.isVisible() and "개발 DB" in label.text()
+    assert page.active_list.viewport().height() >= page.active_list.item(0).sizeHint().height()
     assert "개발 DB" in active_row.summary.display_text  # type: ignore[attr-defined]
     assert summaries[-1][0].local_port == 13306  # type: ignore[index,union-attr]
     assert "127.0.0.1:13306" in page.tunnel_state.text()
@@ -518,9 +524,38 @@ def test_rds_crud_start_stop_and_dashboard_projection_share_application_dtos() -
     page.connection_button.click()
     assert tunnels.stop_calls == ["rds-operation"]
     assert page.active_list.count() == 0
+    assert page.active_list.isHidden()
     assert page.connection_button.text() == ""
     assert page.connection_button.toolTip() == "연결 시작"
     assert page.connection_button.accessibleName() == "연결 시작"
+
+
+def test_rds_offline_fixed_relay_is_preserved_until_user_selects_a_replacement() -> None:
+    _app()
+    from dataclasses import replace
+
+    saved = FakeSavedSessions()
+    offline = "i-fedcba98765432100"
+    online = "i-0123456789abcdef0"
+    saved.item = replace(saved.item, target_mode=TargetMode.FIXED, target_instance_id=offline)
+    tunnels = FakeTunnels(saved)
+    page = RdsPage(saved, tunnels, FakeEc2(), ImmediateRunner(), lambda *_: None, lambda *_: True)
+    page.set_profile(1)
+    page.session_list.setCurrentRow(0)
+    page.reload_relays()
+    assert page.relay.currentData() == offline
+    assert "연결 불가" in page.relay.currentText()
+    assert not page.connection_button.isEnabled()
+
+    page.local_port.setValue(14306)
+    page.save()
+
+    assert saved.saved[-1].target_instance_id == offline
+    assert saved.saved[-1].local_port == 14306
+    assert not tunnels.start_calls
+    page.relay.setCurrentIndex(page.relay.findData(online))
+    page.save()
+    assert saved.saved[-1].target_instance_id == online
 
 
 def test_rds_complete_new_session_saves_fixed_relay_request() -> None:

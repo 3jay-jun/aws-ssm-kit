@@ -87,6 +87,27 @@ def test_cache_full_and_failed_upload_are_visible(mounted, monkeypatch):
     assert adapter.status(drive).message_code == "drive.transfer.failed"
 
 
+def test_existing_mount_refreshes_credentials_without_releasing_cache(mounted, monkeypatch):
+    adapter, drive, mount, root = mounted
+    mount.state = DriveState.ERROR
+    mount.error = "drive.transfer.failed"
+    call = Mock()
+    monkeypatch.setattr(adapter, "_call", call)
+    pending_before = (root / "pending.json").read_bytes()
+    credentials = PlainCredentials(
+        "ACCESSKEYTEST0001", "not-sensitive-test-value", "new-fixture-token"
+    )
+
+    adapter.connect(drive, credentials, "ap-northeast-2", OperationContext())
+
+    args = call.call_args.args
+    assert args[:2] == (mount, "backend/command")
+    assert args[2]["opt"]["session_token"] == credentials.session_token
+    assert adapter._mounts[1] is mount and mount.state is DriveState.CONNECTED
+    assert (root / "pending.json").read_bytes() == pending_before
+    mount.job.close.assert_not_called()
+
+
 def test_unknown_queue_blocks_stop_and_preserves_ownership(mounted, monkeypatch):
     adapter, drive, mount, root = mounted
     monkeypatch.setattr(adapter, "_call", lambda *_: {})

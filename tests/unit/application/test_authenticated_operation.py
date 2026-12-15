@@ -7,7 +7,11 @@ from aws_connect.application.authentication_service import (
     AuthenticationService,
     OperationCoordinator,
 )
-from aws_connect.application.operations import MAX_PENDING_AUTHENTICATION_OPERATIONS, OperationState
+from aws_connect.application.operations import (
+    MAX_PENDING_AUTHENTICATION_OPERATIONS,
+    OperationContext,
+    OperationState,
+)
 from aws_connect.application.ports import AwsIdentity, IssuedSession
 from aws_connect.application.profile_service import ProfileService, SaveProfileRequest
 from aws_connect.domain.aws_profile import PlainCredentials, SessionCredentials
@@ -118,6 +122,37 @@ def test_expired_token_is_deleted_refreshed_and_original_operation_continues_onc
     assert operations.resume(started.operation_id, "123456").error.message_code == (
         "auth.operation.not_resumable"
     )
+
+
+def test_forced_refresh_precedes_application_work_with_reusable_credentials(tmp_path) -> None:
+    _, _, gateway, _, authentication, _, operations, profile = build(tmp_path)
+    authentication.refresh(profile.id, "123456")
+    calls: list[int] = []
+    started = operations.start_long(
+        profile.id, lambda _context: calls.append(gateway.refresh_calls), force_refresh=True
+    )
+    assert started.state is OperationState.MFA_REQUIRED
+    assert calls == []
+
+    resumed = operations.resume(started.operation_id, "123456")
+
+    assert resumed.state is OperationState.SUCCEEDED
+    assert calls == [2]
+    assert operations.resume(started.operation_id, "123456").error.message_code == (
+        "auth.operation.not_resumable"
+    )
+
+
+def test_cancelled_forced_refresh_does_not_touch_cached_credentials(tmp_path) -> None:
+    store, _, gateway, _, authentication, _, operations, profile = build(tmp_path)
+    authentication.refresh(profile.id, "123456")
+    context = OperationContext()
+    context.cancellation.cancel()
+
+    result = operations.start_long(profile.id, lambda _: None, context, force_refresh=True)
+
+    assert result.state is OperationState.CANCELLED
+    assert gateway.refresh_calls == 1 and store.get_session(profile.id) is not None
 
 
 def test_pending_callable_is_not_represented_and_expired_entries_are_swept(tmp_path) -> None:

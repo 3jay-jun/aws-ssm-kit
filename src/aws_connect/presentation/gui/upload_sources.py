@@ -76,6 +76,9 @@ def format_size(value: int) -> str:
     return "0 B"
 
 
+COMPLETED_UPLOAD_STATES = frozenset({"성공", "무시"})
+
+
 @dataclass
 class UploadQueueEntry:
     source: Path
@@ -206,7 +209,7 @@ class UploadSourcesList(QTableWidget):
             again, "common-refresh.svg", color="#0055ff", tooltip="실패 항목 재시도", size=16
         )
         again.clicked.connect(lambda: retry(entry.source))
-        again.setVisible(entry.state == "실패")
+        again.hide()
         layout.addWidget(again, alignment=Qt.AlignmentFlag.AlignVCenter)
         button = QPushButton()
         button.setObjectName("upload_source_remove")
@@ -266,7 +269,11 @@ class UploadSourcesList(QTableWidget):
         actions.setEnabled(not busy)
         retry = actions.findChild(QPushButton, "upload_retry")
         if retry is not None:
-            retry.setVisible(entry.state == "실패")
+            completed = entry.state in COMPLETED_UPLOAD_STATES
+            tooltip = "다시 업로드" if completed else "실패 항목 재시도"
+            retry.setToolTip(tooltip)
+            retry.setAccessibleName(tooltip)
+            retry.setVisible(completed or entry.state == "실패")
 
 
 class UploadSourceDialog(QFileDialog):

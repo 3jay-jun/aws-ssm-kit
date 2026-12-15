@@ -87,6 +87,8 @@ class AuthenticatedGuiRunner:
         on_error: Callable[[ApplicationError], None],
         on_progress: Callable[[ProgressEvent], None] | None = None,
         on_cancel: Callable[[], None] | None = None,
+        *,
+        force_refresh: bool = False,
     ) -> TaskHandle:
         """Run a session operation with one context across auth, progress and cancel."""
 
@@ -96,6 +98,7 @@ class AuthenticatedGuiRunner:
                 selector,
                 action,
                 OperationContext(cancellation=token, progress=report),
+                force_refresh=force_refresh,
             ),
             lambda result: self._handle(result, on_success, on_error, on_cancel),
             on_error,

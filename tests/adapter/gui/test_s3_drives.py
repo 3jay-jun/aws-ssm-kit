@@ -63,6 +63,27 @@ def test_connected_editor_is_locked_but_disconnect_available(qt_application):
     service.disconnect.assert_called_once_with(1)
 
 
+def test_transfer_error_can_refresh_credentials_without_disconnecting(qt_application):
+    widget, service = page()
+    authentication = Mock()
+    widget._authenticated = authentication
+    drive = service.list.return_value[0].drive
+    service.list.return_value = [DriveStatus(drive, DriveState.ERROR, "drive.transfer.failed")]
+    widget.refresh()
+    assert not widget.recover_button.isHidden() and widget.recover_button.isEnabled()
+    assert widget.connection_button.toolTip() == "연결 종료"
+
+    widget.recover_button.click()
+
+    call = authentication.submit_long.call_args
+    assert call.args[0] == drive.profile_id and call.kwargs["force_refresh"]
+    assert widget._busy
+    service.disconnect.assert_not_called()
+    service.connect.assert_not_called()
+    call.kwargs["on_cancel"]()
+    assert not widget._busy and widget.connection_button.isEnabled()
+
+
 def test_search_does_not_discard_editor_and_new_cancel_keeps_draft(qt_application, monkeypatch):
     widget, _ = page()
     widget.name.setText("Draft")

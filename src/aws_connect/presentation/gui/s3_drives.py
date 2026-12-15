@@ -233,6 +233,9 @@ class S3DrivesPage(QWidget):
         set_button_icon(self.open_button, "file-folder.svg", tooltip="탐색기에서 열기")
         self.open_button.clicked.connect(self.open_explorer)
         toolbar.addWidget(self.open_button)
+        self.recover_button = QPushButton("인증 갱신 후 복구")
+        self.recover_button.clicked.connect(self.recover_selected)
+        toolbar.addWidget(self.recover_button)
         for button, icon, title in (
             (self.edit_button, "common-save.svg", "저장"),
             (self.connection_button, "common-start.svg", "연결 시작"),
@@ -506,6 +509,9 @@ class S3DrivesPage(QWidget):
             )
         )
         self.open_button.setEnabled(enabled and state is DriveState.CONNECTED)
+        recoverable = self._can_recover(selected)
+        self.recover_button.setVisible(recoverable)
+        self.recover_button.setEnabled(enabled and recoverable)
         pending_uploads = (
             selected is not None and self._items[selected.require_id()].pending_uploads
         )
@@ -735,7 +741,23 @@ class S3DrivesPage(QWidget):
             else:
                 self.connect_selected()
 
-    def _connect_drive(self, drive: S3Drive) -> None:
+    def _can_recover(self, drive: S3Drive | None) -> bool:
+        if drive is None or self._authenticated is None:
+            return False
+        status = self._items[drive.require_id()]
+        return status.state is DriveState.ERROR and status.message_code == "drive.transfer.failed"
+
+    def recover_selected(self) -> None:
+        drive = self._selected()
+        if (
+            drive is not None
+            and not self._busy
+            and self._shutdown is None
+            and self._can_recover(drive)
+        ):
+            self._connect_drive(drive, force_refresh=True)
+
+    def _connect_drive(self, drive: S3Drive, *, force_refresh: bool = False) -> None:
         self._busy = True
         self._actions()
         if self._authenticated:
@@ -745,6 +767,7 @@ class S3DrivesPage(QWidget):
                 self._done,
                 self._failed,
                 on_cancel=lambda: self._done(None),
+                force_refresh=force_refresh,
             )
             if self._busy:
                 self._task = handle

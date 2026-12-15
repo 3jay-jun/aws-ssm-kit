@@ -46,18 +46,23 @@ class AuthenticatedOperationCoordinator:
         selector: str | int | None,
         action: Callable[[OperationContext], T],
         context: OperationContext | None = None,
+        *,
+        force_refresh: bool = False,
     ) -> OperationResult[T]:
         """Authenticate a long operation without nesting its typed result contract."""
 
         initial = context or OperationContext(operation_id=new_operation_id())
         self._sweep_expired()
-        attempted = self._invoke(initial.operation_id, lambda: action(initial), initial)
-        if (
-            attempted.state is not OperationState.FAILED
-            or not isinstance(attempted.error, CredentialValidationError)
-            or attempted.error.message_code != "auth.mfa_required"
-        ):
-            return attempted
+        if initial.cancellation.is_cancellation_requested:
+            return OperationResult(initial.operation_id, OperationState.CANCELLED)
+        if not force_refresh:
+            attempted = self._invoke(initial.operation_id, lambda: action(initial), initial)
+            if (
+                attempted.state is not OperationState.FAILED
+                or not isinstance(attempted.error, CredentialValidationError)
+                or attempted.error.message_code != "auth.mfa_required"
+            ):
+                return attempted
         # The action is the authority on whether its cached credentials are usable.
         # A feature-level MFA-required result must not be short-circuited by the
         # expiry-only local status projection.  Discard only the temporary session;

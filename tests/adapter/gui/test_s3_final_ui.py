@@ -118,6 +118,55 @@ def test_queue_mutations_blocked_during_upload_and_stale_events_ignored(tmp_path
     page._upload_cancelled()
 
 
+def test_reselecting_completed_jar_resets_progress_and_confirms_overwrite(tmp_path: Path) -> None:
+    page, service = make_page()
+    source = tmp_path / "app.jar"
+    source.write_bytes(b"old JAR")
+    key = "app.jar"
+    uri = f"s3://test-upload-bucket/{key}"
+    confirmations: list[bool] = []
+
+    def confirm(_parent, plan: UploadPlan) -> UploadConflictPolicy:
+        confirmations.append(plan.items[0].exists)
+        return UploadConflictPolicy.OVERWRITE
+
+    page._confirm_upload = confirm
+    service.prepare_upload.side_effect = [
+        UploadPlan(7, "ap-northeast-2", (UploadItem(source, "test-upload-bucket", key, 7, False),)),
+        UploadPlan(7, "ap-northeast-2", (UploadItem(source, "test-upload-bucket", key, 12, True),)),
+    ]
+    service.upload.side_effect = lambda plan, **_: UploadSummary((uri,), plan.items[0].size)
+    page.add_sources([source])
+    page.prepare_upload()
+    assert page._queue[source].state == "성공" and page.progress.value() == 100
+
+    source.write_bytes(b"modified JAR")
+    page.add_sources([source, source])
+    assert len(page._queue) == page.upload_sources.rowCount() == 1
+    assert page._queue[source].state == "대기" and page.progress.value() == 0
+    assert page._queue[source].started == "-" and page.upload.isEnabled()
+    page.prepare_upload()
+
+    assert confirmations == [False, True]
+    assert service.upload.call_count == 2
+    assert service.upload.call_args.args[0].items[0].size == 12
+    assert service.upload.call_args.kwargs["policy"] is UploadConflictPolicy.OVERWRITE
+    assert page._queue[source].state == "성공" and page.progress.value() == 100
+
+    page.prefix.setText("different/")
+    service.prepare_upload.side_effect = None
+    service.prepare_upload.return_value = UploadPlan(
+        7, "ap-northeast-2", (UploadItem(source, "test-upload-bucket", key, 12, True),)
+    )
+    again = page.upload_sources.cellWidget(0, 8).findChild(QPushButton, "upload_retry")
+    assert not again.isHidden() and again.toolTip() == "다시 업로드"
+    again.click()
+
+    service.prepare_upload.assert_called_with((source,), "test-upload-bucket", "", 7)
+    assert confirmations == [False, True, True]
+    assert service.upload.call_count == 3
+
+
 def test_search_dialog_moves_or_searches_and_keeps_cancel_non_mutating() -> None:
     page, service = make_page()
 
