@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
@@ -90,9 +90,8 @@ class LogsSettingsPage(QWidget):
             "프로그램 동작과 AWS 요청 이력을 확인할 수 있습니다. "
             "민감한 인증정보와 Secret 값은 마스킹되어 기록됩니다.",
         )
-        page_head.addLayout(heading_copy)
-        page_head.addStretch()
-        self.open_button = QPushButton("로그 폴더 열기 ↗")
+        page_head.addLayout(heading_copy, 1)
+        self.open_button = QPushButton("로그 폴더 열기")
         self.open_button.setObjectName("logs_open_folder")
         self.open_button.clicked.connect(self.open_log_folder)
         page_head.addWidget(self.open_button, alignment=Qt.AlignmentFlag.AlignTop)
@@ -161,7 +160,7 @@ class LogsSettingsPage(QWidget):
         self.entries.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.entries.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.entries.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.entries.currentCellChanged.connect(self._selection_changed)
+        self.entries.itemSelectionChanged.connect(self._selection_changed)
         self.entries.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.ResizeToContents
         )
@@ -182,10 +181,10 @@ class LogsSettingsPage(QWidget):
         use_first_column_selection_bar(self.entries)
         card_layout.addWidget(self.entries, 1)
 
-        details = QFrame()
-        details.setObjectName("managed_log_detail")
-        details.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
-        detail_layout = QVBoxLayout(details)
+        self.details = QFrame()
+        self.details.setObjectName("managed_log_detail")
+        self.details.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        detail_layout = QVBoxLayout(self.details)
         detail_layout.setContentsMargins(12, 8, 12, 8)
         detail_layout.setSpacing(6)
         summary = QHBoxLayout()
@@ -268,7 +267,19 @@ class LogsSettingsPage(QWidget):
         self.detail_body.setWidget(body)
         detail_layout.addWidget(self.detail_body)
         self._toggle_detail(True)
-        card_layout.addWidget(details)
+        card_layout.addWidget(self.details)
+        self.details.hide()
+        self.empty_state = QWidget()
+        empty_row = QHBoxLayout(self.empty_state)
+        empty_row.setContentsMargins(0, 0, 0, 0)
+        self.empty_message = QLabel("선택한 조건에 해당하는 작업 기록이 없습니다.")
+        self.empty_message.setObjectName("helper_text")
+        self.empty_message.setWordWrap(True)
+        empty_row.addWidget(self.empty_message, 1)
+        self.clear_filters = QPushButton("필터 초기화")
+        self.clear_filters.clicked.connect(self._clear_filters)
+        empty_row.addWidget(self.clear_filters)
+        card_layout.addWidget(self.empty_state)
         notice = QLabel(
             "Access Key, Secret Key, Session Token, MFA 코드와 Secret 원문은 표시하거나 "
             "내보내지 않습니다. 상세 복사와 진단 ZIP에도 같은 마스킹 정책을 적용합니다."
@@ -363,6 +374,7 @@ class LogsSettingsPage(QWidget):
 
     def _apply_entries(self, entries: list[ManagedLogEntry]) -> None:
         self._entries = entries
+        self.empty_state.setVisible(not entries)
         self.entries.setRowCount(len(entries))
         for row, entry in enumerate(entries):
             view_model = build_activity_log_row_view_model(entry)
@@ -395,13 +407,13 @@ class LogsSettingsPage(QWidget):
         else:
             self._show_detail(None)
 
-    def _selection_changed(
-        self, current_row: int, _current_column: int, _previous_row: int, _previous_column: int
-    ) -> None:
-        entry = self._entries[current_row] if 0 <= current_row < len(self._entries) else None
-        self._show_detail(entry)
+    def _selection_changed(self) -> None:
+        selected = self.entries.selectionModel().selectedRows()
+        row = selected[0].row() if selected else -1
+        self._show_detail(self._entries[row] if 0 <= row < len(self._entries) else None)
 
     def _show_detail(self, entry: ManagedLogEntry | None) -> None:
+        self.details.setVisible(entry is not None)
         if entry is None:
             for value in self._detail_labels.values():
                 value.setText("-")
@@ -570,6 +582,21 @@ class LogsSettingsPage(QWidget):
         )
 
     def _filter_changed(self, *_args: object) -> None:
+        self.refresh()
+
+    def _clear_filters(self) -> None:
+        with (
+            QSignalBlocker(self.period_filter),
+            QSignalBlocker(self.level_filter),
+            QSignalBlocker(self.feature_filter),
+            QSignalBlocker(self.search),
+            QSignalBlocker(self.errors_only),
+        ):
+            self.period_filter.setCurrentText("전체")
+            self.level_filter.setCurrentIndex(0)
+            self.feature_filter.setCurrentIndex(0)
+            self.search.clear()
+            self.errors_only.setChecked(False)
         self.refresh()
 
 

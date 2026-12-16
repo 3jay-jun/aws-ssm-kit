@@ -48,9 +48,11 @@ class AppUpdateDialog(QDialog):
         self._download_task: TaskHandle | None = None
         self._busy = False
         self.setWindowTitle("프로그램 업데이트")
-        self.resize(535, 340)
+        self.setMinimumWidth(555)
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel(f"현재 버전 {service.version or '확인 불가'}"))
+        version = QLabel(f"현재 버전 {service.version or '확인 불가'}")
+        version.setObjectName("section_title")
+        layout.addWidget(version)
         self.preview = QCheckBox("프리릴리스 포함")
         self.preview.toggled.connect(self._reset)
         layout.addWidget(self.preview)
@@ -60,6 +62,8 @@ class AppUpdateDialog(QDialog):
         self.notes = QPlainTextEdit()
         self.notes.setReadOnly(True)
         self.notes.setAccessibleName("릴리스 변경사항")
+        self.notes.setMinimumHeight(130)
+        self.notes.hide()
         layout.addWidget(self.notes, 1)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
@@ -69,8 +73,8 @@ class AppUpdateDialog(QDialog):
         self.check_button = QPushButton("업데이트 확인")
         self.download_button = QPushButton("Setup 다운로드")
         self.release_button = QPushButton("릴리스 페이지")
-        self.folder_button = QPushButton("다운로드 폴더")
-        self.install_button = QPushButton("정리 후 설치")
+        self.folder_button = QPushButton("다운로드 폴더 열기")
+        self.install_button = QPushButton("앱에서 설치")
         self.cancel_button = QPushButton("다운로드 취소")
         for button, action in (
             (self.check_button, self._check),
@@ -85,10 +89,12 @@ class AppUpdateDialog(QDialog):
         layout.addLayout(buttons)
         self.rejected.connect(self.cancel_download)
         self._refresh_actions()
+        self.adjustSize()
 
     def _refresh_actions(self) -> None:
         release, download = self._release, self._download
         self.check_button.setEnabled(not self._busy)
+        self.check_button.setDefault(release is None)
         self.preview.setEnabled(not self._busy)
         self.release_button.setVisible(release is not None and not self._busy)
         self.download_button.setVisible(
@@ -103,11 +109,14 @@ class AppUpdateDialog(QDialog):
             download is not None and download.verified_publisher and not self._busy
         )
         self.cancel_button.setVisible(self._download_task is not None)
+        self.download_button.setDefault(not self.download_button.isHidden())
+        self.install_button.setDefault(not self.install_button.isHidden())
 
     def _reset(self) -> None:
         self._release = None
         self._download = None
         self.notes.clear()
+        self.notes.hide()
         self.status.clear()
         self._refresh_actions()
 
@@ -135,6 +144,7 @@ class AppUpdateDialog(QDialog):
                 notice += "\n릴리스 페이지에서 설치본을 확인하세요."
             self.status.setText(notice)
             self.notes.setPlainText(release.notes)
+            self.notes.setVisible(bool(release.notes.strip()))
         self._refresh_actions()
 
     def _start_download(self) -> None:
@@ -188,13 +198,11 @@ class AppUpdateDialog(QDialog):
         if result.state is OperationState.CANCELLED or result.value is None:
             self.status.setText("다운로드를 취소했습니다.")
         elif result.value.verified_publisher:
-            self.status.setText(
-                "파일 무결성과 게시자 서명을 확인했습니다. 설치를 시작할 수 있습니다."
-            )
+            self.status.setText("다운로드와 서명 확인을 완료했습니다. ‘앱에서 설치’를 누르세요.")
         else:
             self.status.setText(
                 "다운로드와 SHA-256 확인을 완료했습니다. "
-                "앱 내 설치에는 게시자 서명이 등록된 배포본이 필요합니다."
+                "다운로드 폴더를 열어 Setup을 직접 실행하세요."
             )
 
     def _failed(self, error: ApplicationError) -> None:

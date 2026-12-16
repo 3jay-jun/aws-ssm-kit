@@ -4,6 +4,7 @@ from dataclasses import replace
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QResizeEvent
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -29,7 +31,12 @@ from aws_connect.application.dashboard_service import (
 )
 from aws_connect.domain.errors import ApplicationError
 from aws_connect.presentation.gui.icons import gui_icon, set_button_icon, status_badge
-from aws_connect.presentation.gui.page_layout import apply_page_layout, page_heading
+from aws_connect.presentation.gui.page_layout import (
+    PAGE_MARGINS,
+    PAGE_SPACING,
+    apply_page_layout,
+    page_heading,
+)
 from aws_connect.presentation.gui.tasks import GuiTaskRunner
 from aws_connect.presentation.gui.view_models import (
     LogBadgeViewModel,
@@ -52,6 +59,9 @@ _PERMISSION_BADGES = {
 }
 
 
+_FEATURE_CARD_MIN_WIDTH = 235
+
+
 class FeatureCard(QFrame):
     activated = Signal(str)
 
@@ -59,7 +69,7 @@ class FeatureCard(QFrame):
         super().__init__()
         self.setObjectName("feature_card")
         self.setProperty("feature", route)
-        self.setMinimumWidth(235)
+        self.setMinimumWidth(_FEATURE_CARD_MIN_WIDTH)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 16, 14, 14)
         layout.setSpacing(8)
@@ -80,9 +90,13 @@ class FeatureCard(QFrame):
         copy.setWordWrap(True)
         copy.setMinimumHeight(52)
         layout.addWidget(copy)
+        self._permission_details = QWidget()
+        detail_layout = QVBoxLayout(self._permission_details)
+        detail_layout.setContentsMargins(0, 0, 0, 0)
+        detail_layout.setSpacing(8)
         caption = QLabel("권한 상태")
         caption.setObjectName("field_label")
-        layout.addWidget(caption)
+        detail_layout.addWidget(caption)
         self._permissions: dict[str, tuple[QLabel, QLabel]] = {}
         self._permission_labels = {
             definition.key: definition.label for definition in PERMISSIONS[route]
@@ -99,7 +113,15 @@ class FeatureCard(QFrame):
             permissions.addWidget(label, index, 1)
             self._permissions[definition.key] = (state_icon, label)
         permissions.setColumnStretch(1, 1)
-        layout.addLayout(permissions)
+        detail_layout.addLayout(permissions)
+        self._permission_toggle = QToolButton()
+        self._permission_toggle.setObjectName("dashboard_permission_toggle")
+        self._permission_toggle.setText("권한 상세")
+        self._permission_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._permission_toggle.setCheckable(True)
+        self._permission_toggle.toggled.connect(self._toggle_permissions)
+        layout.addWidget(self._permission_toggle, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(self._permission_details)
         layout.addStretch()
         button = QPushButton(action)
         button.setObjectName(f"dashboard_{route}_button")
@@ -107,6 +129,16 @@ class FeatureCard(QFrame):
         button.clicked.connect(lambda: self.activated.emit(route))
         layout.addWidget(button)
         self.apply_capability(None)
+
+    def set_compact(self, compact: bool) -> None:
+        self._permission_toggle.setVisible(compact)
+        self._toggle_permissions(self._permission_toggle.isChecked())
+
+    def _toggle_permissions(self, expanded: bool) -> None:
+        self._permission_toggle.setArrowType(
+            Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
+        )
+        self._permission_details.setVisible(expanded or self._permission_toggle.isHidden())
 
     def apply_capability(self, capability: FeatureCapability | None) -> None:
         badge = status_badge(
@@ -181,8 +213,9 @@ class DashboardPage(QScrollArea):
         actions.addWidget(self.checked_at)
         head.addLayout(actions)
         layout.addLayout(head)
-        cards = QHBoxLayout()
-        cards.setSpacing(14)
+        self._card_grid = QGridLayout()
+        self._card_grid.setSpacing(PAGE_SPACING)
+        self._card_columns = 0
         self.cards: dict[str, FeatureCard] = {}
         for route, card_title, description, action in (
             ("ec2", "EC2 접속", "EC2 인스턴스에 SSM으로 접속하는 기능입니다.", "EC2 접속하기"),
@@ -202,9 +235,9 @@ class DashboardPage(QScrollArea):
         ):
             card = FeatureCard(route, card_title, description, action)
             card.activated.connect(self.activated)
-            cards.addWidget(card, 1)
             self.cards[route] = card
-        layout.addLayout(cards, 1)
+        layout.addLayout(self._card_grid, 1)
+        self._layout_cards()
         recent_card = QFrame()
         recent_card.setProperty("role", "card")
         recent_layout = QVBoxLayout(recent_card)
@@ -217,7 +250,7 @@ class DashboardPage(QScrollArea):
         recent_copy.addWidget(QLabel("최근 실행한 작업 이력을 표시합니다."))
         recent_head.addLayout(recent_copy)
         recent_head.addStretch()
-        logs_button = QPushButton("작업 기록 전체 보기 →")
+        logs_button = QPushButton("작업 기록 전체 보기")
         logs_button.setObjectName("dashboard_logs_button")
         logs_button.clicked.connect(lambda: self.activated.emit("logs"))
         recent_head.addWidget(logs_button)
@@ -238,6 +271,34 @@ class DashboardPage(QScrollArea):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
         recent_layout.addWidget(self.recent)
         layout.addWidget(recent_card)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._layout_cards()
+
+    def _layout_cards(self) -> None:
+        width = (
+            self.contentsRect().width()
+            - self.verticalScrollBar().sizeHint().width()
+            - PAGE_MARGINS[0]
+            - PAGE_MARGINS[2]
+        )
+        columns = next(
+            count
+            for count in (4, 2, 1)
+            if count == 1 or width >= count * _FEATURE_CARD_MIN_WIDTH + (count - 1) * PAGE_SPACING
+        )
+        if self._card_columns == columns:
+            return
+        for index in range(self._card_columns):
+            self._card_grid.setColumnStretch(index, 0)
+        for index, card in enumerate(self.cards.values()):
+            self._card_grid.removeWidget(card)
+            self._card_grid.addWidget(card, *divmod(index, columns))
+            card.set_compact(columns < 4)
+        for index in range(columns):
+            self._card_grid.setColumnStretch(index, 1)
+        self._card_columns = columns
 
     def set_profile(self, profile_id: int | None) -> None:
         self._generation += 1

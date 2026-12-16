@@ -492,7 +492,7 @@ def test_rds_crud_start_stop_and_dashboard_projection_share_application_dtos() -
     page.session_list.setCurrentRow(0)
     page.resize(1024, 720)
     page.show()
-    assert page.connection_button.text() == ""
+    assert page.connection_button.text() == "연결 시작"
     assert page.connection_button.toolTip() == "연결 시작"
     assert page.connection_button.accessibleName() == "연결 시작"
     assert page.start_button is page.stop_button is page.connection_button
@@ -505,17 +505,22 @@ def test_rds_crud_start_stop_and_dashboard_projection_share_application_dtos() -
     label = active_row.findChild(QLabel, "active_tunnel_address")
     assert label is not None and label.isVisible() and "개발 DB" in label.text()
     assert page.active_list.viewport().height() >= page.active_list.item(0).sizeHint().height()
+    for button in active_row.findChildren(QPushButton):
+        viewport = page.active_list.viewport()
+        assert viewport.rect().contains(
+            button.rect().translated(button.mapTo(viewport, button.rect().topLeft()))
+        )
     assert "개발 DB" in active_row.summary.display_text  # type: ignore[attr-defined]
     assert summaries[-1][0].local_port == 13306  # type: ignore[index,union-attr]
     assert "127.0.0.1:13306" in page.tunnel_state.text()
     assert page.copy_address_button.isEnabled()
-    assert page.connection_button.text() == ""
-    assert page.connection_button.toolTip() == "연결 종료"
+    assert page.connection_button.text() == "터널 종료"
+    assert page.connection_button.toolTip() == "터널 종료"
     assert (
         page.session_list.itemWidget(page.session_list.item(0)).findChild(QFrame, "status_dot")
         is not None
     )
-    assert page.connection_button.accessibleName() == "연결 종료"
+    assert page.connection_button.accessibleName() == "터널 종료"
     page.copy_address_button.click()
     assert app.clipboard().text() == "Host: 127.0.0.1\nPort: 13306"
     page.copy_address_button.menu().actions()[2].trigger()
@@ -525,7 +530,7 @@ def test_rds_crud_start_stop_and_dashboard_projection_share_application_dtos() -
     assert tunnels.stop_calls == ["rds-operation"]
     assert page.active_list.count() == 0
     assert page.active_list.isHidden()
-    assert page.connection_button.text() == ""
+    assert page.connection_button.text() == "연결 시작"
     assert page.connection_button.toolTip() == "연결 시작"
     assert page.connection_button.accessibleName() == "연결 시작"
 
@@ -1258,7 +1263,8 @@ def test_ec2_favorites_selection_and_history_combine_without_cross_profile_state
     page.favorites_only.setChecked(False)
     page.table.selectRow(0)
     page.set_profile(None)
-    assert page.session_state.text() == "인스턴스를 선택하세요."
+    assert "AWS 프로필을 선택하세요" in page.session_state.text()
+    assert page.inventory_action.text() == "프로필 선택"
     assert page.table.rowCount() == 0
 
 

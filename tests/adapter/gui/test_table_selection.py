@@ -34,3 +34,11 @@ def test_selected_row_background_has_only_one_first_column_bar() -> None:
     image = canvas.toImage()
     assert image.pixelColor(0, 15) == QColor("#2563eb")
     assert image.pixelColor(40, 15) == QColor("#eff6ff")
+
+    option.state |= QStyle.StateFlag.State_HasFocus
+    painter.begin(canvas)
+    delegate.paint(painter, option, model.index(0, 1))
+    painter.end()
+    focused = canvas.toImage()
+    assert focused.pixelColor(42, 15) == QColor("#1d4ed8")
+    assert focused.pixelColor(56, 15) == QColor("#eff6ff")

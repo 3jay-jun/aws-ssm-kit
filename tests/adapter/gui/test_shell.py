@@ -4,6 +4,7 @@ import os
 from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSystemTrayIcon,
     QWidget,
 )
@@ -37,6 +39,7 @@ from aws_connect.application.operations import (
     OperationState,
 )
 from aws_connect.application.profile_service import ProfileSummary, SaveProfileRequest
+from aws_connect.application.s3_service import S3LocationService, S3Service
 from aws_connect.domain.errors import ApplicationError, ConfigurationError
 from aws_connect.presentation.gui.errors import GuiErrorPresentation
 from aws_connect.presentation.gui.tasks import ApplicationTask, GuiTaskRunner
@@ -232,6 +235,8 @@ def _window(
     active_delete_confirmation=None,
     profile_clone_name_provider=None,
     s3_drives=None,
+    s3_locations: S3LocationService | None = None,
+    s3: S3Service | None = None,
     app_updates: AppUpdateService | None = None,
 ) -> tuple[MainWindow, FakeProfiles, FakeOperations]:
     _app()
@@ -251,6 +256,8 @@ def _window(
         active_delete_confirmation=active_delete_confirmation,
         profile_clone_name_provider=profile_clone_name_provider,
         connection_lifecycle=lifecycle,  # type: ignore[arg-type]
+        s3_locations=s3_locations,
+        s3=s3,
         s3_drives=s3_drives,
         app_updates=app_updates,
         auto_start=auto_start,
@@ -277,11 +284,13 @@ def test_update_navigation_offers_setup_only_to_installed_apps(installed: bool) 
     menu.click()
     dialog = window._update_dialog
     assert dialog is not None and dialog.isVisible()
+    assert dialog.notes.isHidden()
     dialog.preview.setChecked(True)
     dialog.check_button.click()
     app.processEvents()
 
     updater.check.assert_called_once_with(include_prereleases=True)
+    assert dialog.notes.isVisible()
     assert dialog.notes.toPlainText() == "업데이트 변경사항"
     assert dialog.release_button.isVisible()
     assert dialog.download_button.isVisible() is installed
@@ -897,6 +906,90 @@ def test_1024_by_720_shell_keeps_critical_regions_inside_viewport() -> None:
     assert window.findChild(QFrame, "authentication_header") is None
     assert window.profile_button.width() > 0 and window.profile_button.height() > 0
     assert window.dashboard_page.mapTo(window.centralWidget(), window.dashboard_page.pos()).y() == 0
+    dashboard = window.dashboard_page
+    assert dashboard.horizontalScrollBar().maximum() == 0
+    add_profile = dashboard.add_profile_button
+    assert (
+        dashboard.viewport()
+        .rect()
+        .contains(
+            add_profile.rect().translated(
+                add_profile.mapTo(dashboard.viewport(), add_profile.rect().topLeft())
+            )
+        )
+    )
+    cards = tuple(dashboard.cards.values())
+    assert cards[0].y() == cards[1].y() < cards[2].y() == cards[3].y()
+    for route in dashboard.cards:
+        button = dashboard.findChild(QPushButton, f"dashboard_{route}_button")
+        assert button is not None
+        assert (
+            dashboard.viewport()
+            .rect()
+            .contains(
+                button.rect().translated(
+                    button.mapTo(dashboard.viewport(), button.rect().topLeft())
+                )
+            )
+        )
+    window.hide()
+
+
+def test_1024_by_720_s3_keeps_path_and_transfer_actions_visible(tmp_path: Path) -> None:
+    app = _app()
+    locations = Mock()
+    locations.list.return_value = []
+    service = Mock()
+    service.list_buckets.return_value = ["test-artifacts-bucket"]
+    service.list_objects.return_value = []
+    window, _, _ = _window(auto_start=False, s3_locations=locations, s3=service)
+    page = window.s3_page
+    assert page is not None
+    window.resize(1024, 720)
+    window.pages.setCurrentWidget(page)
+    window.show()
+    page.set_profile(1)
+    page.prefix.setText("builds/releases/")
+    page.list_objects()
+    fixture = tmp_path / "example.jar"
+    fixture.write_bytes(b"fixture")
+    page.add_sources([fixture])
+    page.cancel_download_button.show()
+    app.processEvents()
+
+    assert window.size().width() == 1024 and window.size().height() == 720
+    assert page.breadcrumb.accessibleName() == "s3://test-artifacts-bucket/builds/releases/"
+    browser = page.findChild(QScrollArea, "s3_browser_scroll")
+    assert browser is not None
+    assert browser.horizontalScrollBar().maximum() == 0
+    assert page.upload_sources.horizontalScrollBar().maximum() == 0
+    assert page.upload.isVisible() and page.rect().contains(
+        page.upload.rect().translated(page.upload.mapTo(page, page.upload.rect().topLeft()))
+    )
+    toolbar_buttons = (
+        page.findChild(QPushButton, "s3_browse"),
+        page.open_object_button,
+        page.cancel_download_button,
+        page.delete_object_button,
+        page.refresh_objects,
+    )
+    browser.verticalScrollBar().setValue(browser.verticalScrollBar().maximum())
+    for button in toolbar_buttons:
+        assert button is not None and button.isVisible()
+        assert page.rect().contains(
+            button.rect().translated(button.mapTo(page, button.rect().topLeft()))
+        )
+        assert button.mapTo(page, button.rect().bottomRight()).y() < browser.y()
+    for button in (page.add_sources_button, page.findChild(QPushButton, "s3_queue_more")):
+        assert button is not None and button.isVisible()
+        assert (
+            browser.viewport()
+            .rect()
+            .contains(
+                button.rect().translated(button.mapTo(browser.viewport(), button.rect().topLeft()))
+            )
+        )
+    window.hide()
 
 
 def test_desktop_shell_uses_mockup_geometry_tokens_exactly() -> None:

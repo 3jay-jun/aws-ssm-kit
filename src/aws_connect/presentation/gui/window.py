@@ -828,6 +828,7 @@ class MainWindow(QMainWindow):
             )
             self.ec2_page.error_raised.connect(self._show_error)
             self.ec2_page.notice_raised.connect(self._notify)
+            self.ec2_page.profile_requested.connect(self.open_profiles)
             self.ec2_page.target_requested.connect(self._show_ec2_target)
             self.ec2_page.profile_name = self._profile_name
             self.pages.addWidget(self.ec2_page)
@@ -864,6 +865,7 @@ class MainWindow(QMainWindow):
             )
             self.secrets_page.error_raised.connect(self._show_error)
             self.secrets_page.notice_raised.connect(self._notify)
+            self.secrets_page.profile_requested.connect(self.open_profiles)
             self.secrets_page.rds_values_selected.connect(self._prefill_rds_endpoint)
             self.pages.addWidget(self.secrets_page)
         else:
@@ -878,6 +880,7 @@ class MainWindow(QMainWindow):
             )
             self.s3_page.error_raised.connect(self._show_error)
             self.s3_page.notice_raised.connect(self._notify)
+            self.s3_page.profile_requested.connect(self.open_profiles)
             self.pages.addWidget(self.s3_page)
         else:
             self.pages.addWidget(self._placeholder("S3 파일"))
@@ -987,10 +990,6 @@ class MainWindow(QMainWindow):
         self.refresh_action.setObjectName("profile_refresh_action")
         self.refresh_action.triggered.connect(self.refresh_token)
 
-        label = QLabel("WORKSPACE")
-        label.setObjectName("navigation_label")
-        label.setContentsMargins(12, 0, 0, 3)
-        layout.addWidget(label)
         group = QButtonGroup(navigation)
         group.setExclusive(True)
         entries: tuple[tuple[int, str, str], ...] = (

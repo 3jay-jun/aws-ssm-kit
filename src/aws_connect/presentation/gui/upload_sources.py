@@ -15,6 +15,7 @@ from PySide6.QtGui import (
     QImageReader,
     QPainter,
     QPixmap,
+    QResizeEvent,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -119,8 +120,8 @@ class UploadSourcesList(QTableWidget):
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
         self.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        for col, width in enumerate((32, 64, 180, 75, 175, 160, 70, 120, 76)):
-            self.setColumnWidth(col, width)
+        self._compact_columns: bool | None = None
+        self._layout_columns(self.width())
         self.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.setMinimumHeight(214)
         add_check_all_header(self)
@@ -136,6 +137,23 @@ class UploadSourcesList(QTableWidget):
     def count(self) -> int:
         return self.rowCount()
 
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._layout_columns(event.size().width())
+
+    def _layout_columns(self, width: int) -> None:
+        compact = width < 885
+        if self._compact_columns == compact:
+            return
+        self._compact_columns = compact
+        columns = (
+            (32, 58, 180, 62, 82, 136, 82, 80, 76)
+            if compact
+            else (32, 64, 180, 75, 175, 160, 70, 120, 76)
+        )
+        for column, size in enumerate(columns):
+            self.setColumnWidth(column, size)
+
     def _cell(self, row: int, column: int) -> QTableWidgetItem:
         item = self.item(row, column)
         if item is None:
@@ -146,7 +164,7 @@ class UploadSourcesList(QTableWidget):
         super().paintEvent(event)
         if not self.rowCount():
             painter = QPainter(self.viewport())
-            painter.setPen(Qt.GlobalColor.gray)
+            painter.setPen(self.palette().text().color())
             painter.drawText(
                 self.viewport().rect(),
                 Qt.AlignmentFlag.AlignCenter,

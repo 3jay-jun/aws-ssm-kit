@@ -22,5 +22,6 @@ def page_heading(title: str, description: str) -> QVBoxLayout:
         label = QLabel(text)
         label.setObjectName(name)
         label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(name == "page_subtitle")
         layout.addWidget(label)
     return layout

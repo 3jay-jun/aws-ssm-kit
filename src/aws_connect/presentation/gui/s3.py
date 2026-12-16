@@ -88,6 +88,7 @@ class _DropZone(QLabel):
 class S3Page(QWidget):
     error_raised = Signal(object)
     notice_raised = Signal(str)
+    profile_requested = Signal()
 
     def __init__(
         self,
@@ -151,11 +152,8 @@ class S3Page(QWidget):
         layout = QVBoxLayout(self)
         apply_page_layout(layout)
         page_head = QHBoxLayout()
-        heading_copy = page_heading(
-            "S3 파일", "Bucket을 탐색하거나 현재 Prefix에 로컬 파일을 업로드합니다."
-        )
-        page_head.addLayout(heading_copy)
-        page_head.addStretch()
+        heading_copy = page_heading("S3 파일", "버킷을 탐색하고 현재 경로에 파일을 업로드합니다.")
+        page_head.addLayout(heading_copy, 1)
         layout.addLayout(page_head)
 
         self.bucket = QLineEdit(self)
@@ -167,9 +165,12 @@ class S3Page(QWidget):
         self.bucket_catalog = QComboBox()
         self.bucket_catalog.setObjectName("s3_bucket_catalog")
         self.bucket_catalog.setEditable(True)
-        self.bucket_catalog.setMinimumWidth(380)
+        self.bucket_catalog.setMinimumWidth(160)
         self.bucket_catalog.setMaximumWidth(480)
-        self.bucket_catalog.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.bucket_catalog.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.bucket_catalog.setAccessibleName("S3 버킷")
         self.bucket_catalog.currentTextChanged.connect(self.bucket_catalog.setToolTip)
         self.bucket_catalog.activated.connect(
             lambda _index: self._catalog_bucket_selected(self.bucket_catalog.currentText())
@@ -196,11 +197,16 @@ class S3Page(QWidget):
         browser_card.setProperty("role", "card")
         right = QVBoxLayout(browser_card)
         right.setContentsMargins(18, 14, 18, 14)
+        toolbar = QFrame()
+        toolbar.setObjectName("s3_location_toolbar")
+        toolbar.setProperty("role", "card")
+        toolbar_layout = QVBoxLayout(toolbar)
+        toolbar_layout.setContentsMargins(18, 8, 18, 4)
         header = QHBoxLayout()
-        heading = QLabel("S3 Bucket")
+        heading = QLabel("S3 버킷")
         heading.setObjectName("s3_section_title")
         header.addWidget(heading)
-        header.addWidget(self.bucket_catalog)
+        header.addWidget(self.bucket_catalog, 1)
         self.breadcrumb = QWidget()
         self.breadcrumb.setObjectName("s3_breadcrumb")
         self.breadcrumb_layout = QHBoxLayout(self.breadcrumb)
@@ -210,7 +216,9 @@ class S3Page(QWidget):
         breadcrumb_scroll.setWidgetResizable(True)
         breadcrumb_scroll.setWidget(self.breadcrumb)
         breadcrumb_scroll.setFixedHeight(48)
-        header.addWidget(breadcrumb_scroll, 1)
+        breadcrumb_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        breadcrumb_bar = breadcrumb_scroll.horizontalScrollBar()
+        breadcrumb_bar.rangeChanged.connect(lambda _lower, upper: breadcrumb_bar.setValue(upper))
         search = self._action_button("common-search.svg", "검색 / 경로 이동", self.open_search)
         search.setObjectName("s3_browse")
         header.addWidget(search)
@@ -227,8 +235,28 @@ class S3Page(QWidget):
             "common-delete.svg", "선택 파일 삭제", self.delete_selected_object, danger=True
         )
         header.addWidget(self.delete_object_button)
-        header.addWidget(self._action_button("common-refresh.svg", "새로고침", self.list_objects))
-        right.addLayout(header)
+        self.refresh_objects = self._action_button(
+            "common-refresh.svg", "새로고침", self.list_objects
+        )
+        self.refresh_objects.setObjectName("s3_refresh_objects")
+        header.addWidget(self.refresh_objects)
+        toolbar_layout.addLayout(header)
+        path_row = QHBoxLayout()
+        path_label = QLabel("현재 경로")
+        path_label.setObjectName("field_label")
+        path_row.addWidget(path_label)
+        path_row.addWidget(breadcrumb_scroll, 1)
+        toolbar_layout.addLayout(path_row)
+        layout.addWidget(toolbar)
+        status_row = QHBoxLayout()
+        self.listing_status = QLabel("S3 파일을 보려면 AWS 프로필을 선택하세요.")
+        self.listing_status.setObjectName("helper_text")
+        self.listing_status.setWordWrap(True)
+        status_row.addWidget(self.listing_status, 1)
+        self.select_profile_button = QPushButton("프로필 선택")
+        self.select_profile_button.clicked.connect(self.profile_requested.emit)
+        status_row.addWidget(self.select_profile_button)
+        right.addLayout(status_row)
         self.objects = QTableWidget(0, 7)
         self.objects.setObjectName("s3_objects")
         self.objects.setWordWrap(False)
@@ -251,13 +279,14 @@ class S3Page(QWidget):
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
         self.objects.verticalHeader().setDefaultSectionSize(38)
-        self.objects.setMinimumHeight(250)
+        self.objects.setMinimumHeight(160)
         add_check_all_header(self.objects)
         self.search_summary = QWidget()
         summary_layout = QHBoxLayout(self.search_summary)
         summary_layout.setContentsMargins(0, 0, 0, 0)
         self.search_text = QLabel()
         self.search_text.setTextFormat(Qt.TextFormat.PlainText)
+        self.search_text.setWordWrap(True)
         summary_layout.addWidget(self.search_text, 1)
         clear_search = QPushButton("검색 해제")
         clear_search.clicked.connect(lambda: self._navigate_to_prefix(self.prefix.text()))
@@ -348,6 +377,7 @@ class S3Page(QWidget):
         saved_panel.hide()
         self._render_breadcrumb()
         self._sync_upload_action()
+        self.refresh_objects.setEnabled(False)
         self._sync_object_actions()
 
     def _action_button(
@@ -516,6 +546,13 @@ class S3Page(QWidget):
         self._listed_objects.clear()
         self._set_locations([])
         self._profile_id = profile_id
+        self.select_profile_button.setVisible(profile_id is None)
+        self.refresh_objects.setEnabled(profile_id is not None)
+        self._set_listing_status(
+            "S3 파일을 보려면 AWS 프로필을 선택하세요."
+            if profile_id is None
+            else "S3 버킷을 선택하거나 이름을 입력하세요."
+        )
         self._render_sources()
         self.objects.setRowCount(0)
         self._use_direct_bucket_input()
@@ -679,10 +716,13 @@ class S3Page(QWidget):
             if widget is not None:
                 widget.setParent(None)
                 widget.deleteLater()
-        bucket = self._current_bucket().strip() or "Bucket"
+        bucket = self._current_bucket()
+        path = f"s3://{bucket}/{self.prefix.text()}" if bucket else ""
+        self.breadcrumb.setToolTip(path)
+        self.breadcrumb.setAccessibleName(path or "현재 경로")
         root = QToolButton()
         root.setText("/")
-        root.setToolTip(bucket)
+        root.setToolTip(bucket or "버킷 루트")
         root.clicked.connect(lambda _checked=False: self._navigate_to_prefix(""))
         self.breadcrumb_layout.addWidget(root)
         current = ""
@@ -714,12 +754,16 @@ class S3Page(QWidget):
         generation = self._listing_generation
         self._listed_objects.clear()
         self.objects.setRowCount(0)
+        self.search_summary.hide()
         self._sync_object_actions()
         self._render_breadcrumb()
         self._render_queue_state()
         location = (bucket, prefix)
-        if bucket:
-            self._recent_paths = [location] + [p for p in self._recent_paths if p != location][:4]
+        if not bucket:
+            self._set_listing_status("S3 버킷을 선택하거나 이름을 입력하세요.")
+            return
+        self._recent_paths = [location] + [p for p in self._recent_paths if p != location][:4]
+        self._set_listing_status("S3 파일을 불러오는 중입니다…")
 
         def action() -> list[S3Object]:
             return self._s3.list_objects(
@@ -732,7 +776,16 @@ class S3Page(QWidget):
 
         def failed(error: ApplicationError) -> None:
             if generation == self._listing_generation:
+                self._set_listing_status(
+                    "S3 파일 조회에 실패했습니다. 새로고침으로 다시 시도하세요."
+                )
                 self.error_raised.emit(error)
+
+        def cancelled() -> None:
+            if generation == self._listing_generation:
+                self._set_listing_status(
+                    "S3 파일 조회가 취소되었습니다. 새로고침으로 다시 시도하세요."
+                )
 
         if self._authenticated is None:
             self._runner.submit(action, loaded, failed)
@@ -742,11 +795,20 @@ class S3Page(QWidget):
                 action,
                 loaded,
                 failed,
-                lambda: None,
+                cancelled,
             )
+
+    def _set_listing_status(self, message: str) -> None:
+        self.listing_status.setText(message)
+        self.listing_status.setVisible(bool(message))
 
     def _objects_loaded(self, value: Any) -> None:
         self._listed_objects = list(value)
+        self._set_listing_status(
+            "이 경로에 파일이나 폴더가 없습니다."
+            if not self._listed_objects and self._query is None
+            else ""
+        )
         self.search_summary.setVisible(self._query is not None)
         self.search_text.setText(f"검색 결과: {self._query} · {len(self._listed_objects)}개")
         with QSignalBlocker(self.objects):

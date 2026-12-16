@@ -67,3 +67,26 @@
 - With `UV_PROJECT_ENVIRONMENT=.venv-release-v105`, `./scripts/check.ps1` passed
   (774 tests passed, 1 skipped, and critical branch coverage at 100%). Scoped
   `git diff --check` passed. Windows distribution would require a new build.
+
+## 2026-12-16 screen review follow-up
+
+- At 1024 × 720, Home uses two columns and puts the permission rows behind an expandable
+  control. S3 keeps the bucket, path and transfer actions above the scrolling tables.
+  Compact queue widths leave the status, progress and row actions visible.
+- RDS shows Start or Stop beside connection copy. The connected state is shown inline and
+  the active row reserves enough space for its controls. EC2, Secrets and S3 reuse the existing
+  profile dialog and provide distinct prompts for query state and recovery.
+- Updates shows release notes when a newer release is returned, with an explicit install or
+  manual Setup action. Tables and controls distinguish focus from selection. Logs hide details
+  without a selected row and provide one filter reset action when there are no results.
+- Screen changes reuse the existing application services, installer verification and AWS
+  operations. The work adds no database migration, process or network dependency.
+- Qt captures and geometry checks confirmed the Home and S3 controls at 1024 × 720, S3 toolbar
+  visibility after scrolling, the unobstructed RDS row, and both update dialog states. Home
+  also returned to a four-column grid at 1424 × 894. All QA used local fixtures.
+- `scripts/check.ps1` with `UV_PROJECT_ENVIRONMENT=.venv-release-v105` and the current `src`
+  on `PYTHONPATH` passed with 775 tests passed and 1 skipped. Critical branch coverage and
+  security checks passed.
+- The user approved publishing v1.0.8 as a stable release after the tagged build passes
+  automatic verification. Windows 10/11 manual VM verification was unavailable and is
+  disclosed in the release notes for this version.

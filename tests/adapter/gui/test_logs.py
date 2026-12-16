@@ -90,7 +90,7 @@ def test_logs_page_is_authentication_free_and_renders_masked_entries(tmp_path: P
     assert page.findChild(QLabel, "page_title").text() == "작업 기록"
     assert "프로그램 동작과 AWS 요청 이력" in page.findChild(QLabel, "page_subtitle").text()
     assert page.findChild(QFrame, "managed_log_card") is not None
-    assert page.open_button.text() == "로그 폴더 열기 ↗"
+    assert page.open_button.text() == "로그 폴더 열기"
     assert page.settings_panel.isHidden()
     page.settings_toggle.setChecked(True)
     assert not page.settings_panel.isHidden()
@@ -143,6 +143,7 @@ def test_log_filters_are_combined_in_activity_log_query(tmp_path: Path) -> None:
     activity.recent.return_value = []
     page = LogsSettingsPage(settings, activity, Mock(), ImmediateTaskRunner())  # type: ignore[arg-type]
 
+    assert page.details.isHidden()
     page.period_filter.setCurrentText("최근 7일")
     page.level_filter.setCurrentText("오류")
     page.feature_filter.setCurrentText("EC2")
@@ -155,6 +156,13 @@ def test_log_filters_are_combined_in_activity_log_query(tmp_path: Path) -> None:
     assert query.features == ("ec2",)
     assert query.search == "StartSession"
     assert query.errors_only is True
+    assert not page.empty_state.isHidden()
+
+    page.clear_filters.click()
+
+    query = activity.recent.call_args.kwargs["query"]
+    assert query.period_days is None
+    assert not query.levels and not query.features and not query.search and not query.errors_only
 
 
 def test_update_reset_and_explicit_export_use_background_runner_contract(tmp_path: Path) -> None:

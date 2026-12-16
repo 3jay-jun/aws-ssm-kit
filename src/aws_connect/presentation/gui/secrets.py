@@ -62,6 +62,7 @@ class SecretsPage(QWidget):
 
     error_raised = Signal(object)
     notice_raised = Signal(str)
+    profile_requested = Signal()
     rds_values_selected = Signal(str, int)
 
     def __init__(
@@ -120,8 +121,7 @@ class SecretsPage(QWidget):
         heading_copy = page_heading(
             "Secrets", "현재 조회 방식으로 접근 가능한 Secrets Manager 항목을 표시합니다."
         )
-        page_head.addLayout(heading_copy)
-        page_head.addStretch()
+        page_head.addLayout(heading_copy, 1)
         self.list_button = QPushButton()
         self.list_button.setProperty("action_button", True)
         self.list_button.setObjectName("secret_list")
@@ -180,7 +180,7 @@ class SecretsPage(QWidget):
         self.secret_selector.currentIndexChanged.connect(self._selector_changed)
         self.secret_selector.hide()
         id_group.addWidget(self.secret_selector)
-        self.catalog_status = QLabel("Secret 목록 권한을 확인하는 중입니다.")
+        self.catalog_status = QLabel("Secret을 조회하려면 AWS 프로필을 선택하세요.")
         self.catalog_status.setObjectName("helper_text")
         self.catalog_status.setWordWrap(True)
         query.addLayout(id_group, 1)
@@ -194,7 +194,12 @@ class SecretsPage(QWidget):
         self.secret_id.returnPressed.connect(self.get_secret)
         query.addWidget(self.get_button, alignment=Qt.AlignmentFlag.AlignBottom)
         root.addWidget(toolbar)
-        root.addWidget(self.catalog_status)
+        catalog_status_row = QHBoxLayout()
+        catalog_status_row.addWidget(self.catalog_status, 1)
+        self.select_profile_button = QPushButton("프로필 선택")
+        self.select_profile_button.clicked.connect(self.profile_requested.emit)
+        catalog_status_row.addWidget(self.select_profile_button)
+        root.addLayout(catalog_status_row)
 
         relay_panel = QFrame()
         relay_panel.setObjectName("secret_relay_panel")
@@ -369,6 +374,7 @@ class SecretsPage(QWidget):
         if self._profile_id == profile_id:
             return
         self._profile_id = profile_id
+        self.select_profile_button.setVisible(profile_id is None)
         self._lookup_busy = False
         self._relay_test_busy = False
         self._relay_revision += 1
@@ -393,20 +399,31 @@ class SecretsPage(QWidget):
         self._saved_entries = []
         self._selection_changed()
         if profile_id is not None:
-            self.catalog_status.setText("Secret 목록을 불러오는 중입니다…")
-            self.saved_status.setText("저장된 Secret을 불러오는 중입니다…")
             self.load_saved()
             self.load_list()
             self.load_relays()
+        else:
+            self.catalog_status.setText("Secret을 조회하려면 AWS 프로필을 선택하세요.")
+            self.catalog_status.show()
+            self.saved_status.setText("프로필을 선택하면 저장 항목을 불러옵니다.")
+            self.saved_status.show()
 
     def load_saved(self) -> None:
         if self._profile_id is None:
             return
         profile_id = self._profile_id
+        self.saved_status.setText("저장된 Secret을 불러오는 중입니다…")
+        self.saved_status.show()
+
+        def failed(error: ApplicationError) -> None:
+            if self._profile_id == profile_id:
+                self.saved_status.setText("저장된 Secret 조회에 실패했습니다. 다시 조회하세요.")
+                self.error_raised.emit(error)
+
         self._runner.submit(
             lambda: self._secrets.list_saved(profile_id),
             lambda value: self._saved_loaded(value) if self._profile_id == profile_id else None,
-            lambda error: self.error_raised.emit(error) if self._profile_id == profile_id else None,
+            failed,
         )
 
     def _saved_loaded(self, value: Any) -> None:
@@ -457,14 +474,18 @@ class SecretsPage(QWidget):
         self._selection_changed()
 
     def load_list(self) -> None:
+        if self._profile_id is None:
+            return
         if self.lookup_mode.currentData() == SecretLookupMode.VIA_EC2:
+            self.catalog_status.clear()
+            self.catalog_status.hide()
             self.load_saved()
             self.load_relays()
             return
-        if self._profile_id is None:
-            return
         profile_id = self._profile_id
         self.list_button.setEnabled(False)
+        self.catalog_status.setText("Secret 목록을 불러오는 중입니다…")
+        self.catalog_status.show()
 
         def action() -> list[ListedSecret]:
             return self._secrets.list(profile_id)
@@ -477,10 +498,17 @@ class SecretsPage(QWidget):
             if self._profile_id == profile_id:
                 self._list_failed(error)
 
+        def cancelled() -> None:
+            if self._profile_id == profile_id:
+                self.catalog_status.setText(
+                    "목록 조회가 취소되었습니다. 새로고침으로 다시 시도하세요."
+                )
+                self._cancelled()
+
         if self._authenticated is None:
             self._runner.submit(action, loaded, failed)
         else:
-            self._authenticated.submit(profile_id, action, loaded, failed, self._cancelled)
+            self._authenticated.submit(profile_id, action, loaded, failed, cancelled)
 
     def _list_loaded(self, value: Any) -> None:
         self.list_button.setEnabled(self._profile_id is not None)
@@ -582,6 +610,10 @@ class SecretsPage(QWidget):
             self.secret_selector.hide()
             self.secret_id.show()
             return
+        self.catalog_status.setText(
+            "Secret 목록 조회에 실패했습니다. 새로고침으로 다시 시도하세요."
+        )
+        self.catalog_status.show()
         self.error_raised.emit(error)
 
     def get_secret(self) -> None:
@@ -1110,7 +1142,8 @@ class SecretsPage(QWidget):
         if via_ec2:
             self.secret_selector.hide()
             self.secret_id.show()
-            self.catalog_status.setText("")
+            if self._profile_id is not None:
+                self.catalog_status.clear()
         elif self._catalog_entries and self._restored_identifier is None:
             self.secret_selector.show()
             self.secret_id.hide()

@@ -133,6 +133,7 @@ class Ec2Page(QWidget):
     _STALE_START_SECONDS = 15
     error_raised = Signal(object)
     notice_raised = Signal(str)
+    profile_requested = Signal()
     target_requested = Signal(int, str, str)
 
     def __init__(
@@ -156,6 +157,7 @@ class Ec2Page(QWidget):
         self._targets: list[Ec2Target] = []
         self._inventory_loaded = False
         self._loading_targets = False
+        self._inventory_issue = ""
         self._requested_target: str | None = None
         self.profile_name: Callable[[int], str] = lambda profile_id: f"프로필 #{profile_id}"
         self._target_by_id: dict[str, Ec2Target] = {}
@@ -170,8 +172,7 @@ class Ec2Page(QWidget):
         title_block = page_heading(
             "EC2", "EC2 인스턴스를 조회하고 SSM을 통해 Windows Terminal에서 셸을 실행합니다."
         )
-        heading.addLayout(title_block)
-        heading.addStretch()
+        heading.addLayout(title_block, 1)
         self.refresh_button = QPushButton()
         self.refresh_button.setObjectName("ec2_refresh")
         self.refresh_button.setProperty("action_button", True)
@@ -265,6 +266,10 @@ class Ec2Page(QWidget):
         self.session_state.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.session_state.setObjectName("ec2_session_state")
         summary_layout.addWidget(self.session_state, 1)
+        self.inventory_action = QPushButton()
+        self.inventory_action.setProperty("size", "small")
+        self.inventory_action.clicked.connect(self._take_inventory_action)
+        summary_layout.addWidget(self.inventory_action)
         layout.addWidget(self.summary_bar)
         self.summary_icon.hide()
         # Kept as a non-rendered compatibility action; visible actions live in each table row.
@@ -279,6 +284,7 @@ class Ec2Page(QWidget):
         self._instance_timer = QTimer(self)
         self._instance_timer.setInterval(5000)
         self._instance_timer.timeout.connect(self._refresh_starting_instances)
+        self._sync_actions()
 
     def set_profile(self, profile_id: int | None, region: str | None = None) -> None:
         selected_region = region or self._region
@@ -291,6 +297,7 @@ class Ec2Page(QWidget):
         self.region.setCurrentText(selected_region)
         self._targets = []
         self._loading_targets = False
+        self._inventory_issue = ""
         self._inventory_loaded = False
         self._requested_target = None
         self._render_targets()
@@ -308,6 +315,7 @@ class Ec2Page(QWidget):
         revision = self._load_revision
         profile_id = self._profile_id
         self._loading_targets = True
+        self._inventory_issue = ""
         region = self.region.currentText().strip()
         if self.region.findText(region) < 0:
             self.region.addItem(region)
@@ -328,12 +336,14 @@ class Ec2Page(QWidget):
             if revision == self._load_revision:
                 self._loading_targets = False
                 self._requested_target = None
+                self._inventory_issue = "EC2 목록 조회에 실패했습니다."
                 self._failed(error)
 
         def cancelled() -> None:
             if revision == self._load_revision:
                 self._loading_targets = False
                 self._requested_target = None
+                self._inventory_issue = "EC2 목록 조회가 취소되었습니다."
                 self._cancelled()
 
         def action() -> list[Ec2Target]:
@@ -383,12 +393,15 @@ class Ec2Page(QWidget):
                 self.notice_raised.emit("이 리전의 EC2 목록에서 연결 대상을 찾을 수 없습니다.")
 
     def show_target(self, region: str, instance_id: str) -> None:
-        self.filter.clear()
-        self.favorites_only.setChecked(False)
-        self.status.setCurrentIndex(0)
+        self._clear_filters()
         self._requested_target = instance_id
         self.region.setCurrentText(region or self._region)
         self.reload()
+
+    def _clear_filters(self) -> None:
+        self.filter.clear()
+        self.favorites_only.setChecked(False)
+        self.status.setCurrentIndex(0)
 
     def _filters_changed(self) -> None:
         self._starting_targets = {
@@ -575,17 +588,25 @@ class Ec2Page(QWidget):
             and not self._action_busy
         )
         self.summary_icon.setVisible(target is not None and target.last_connected_at is not None)
-        if target is None:
-            if self._loading_targets:
+        action = ""
+        if target is None or self._inventory_issue or self._loading_targets:
+            if self._profile_id is None:
+                message, action = "EC2 인스턴스를 보려면 AWS 프로필을 선택하세요.", "프로필 선택"
+            elif self._loading_targets:
                 message = "EC2 목록을 불러오는 중입니다…"
+            elif self._inventory_issue:
+                message, action = self._inventory_issue, "다시 시도"
             elif self._inventory_loaded and not self._targets:
                 message = "이 리전에 EC2 인스턴스가 없습니다. 리전을 확인하세요."
             elif self._targets and self.table.rowCount() == 0:
-                message = "검색 조건에 맞는 인스턴스가 없습니다. 검색 또는 필터를 확인하세요."
+                message, action = "검색 조건에 맞는 인스턴스가 없습니다.", "필터 초기화"
             else:
                 message = "인스턴스를 선택하세요."
             self.session_state.setText(message)
+            self.inventory_action.setText(action)
+            self.inventory_action.setVisible(bool(action))
             return
+        self.inventory_action.hide()
         history = (
             f"마지막 연결 성공 ({ec2_connection_time(target.last_connected_at)})"
             if target.last_connected_at is not None
@@ -594,6 +615,14 @@ class Ec2Page(QWidget):
         self.session_state.setText(
             f"선택한 인스턴스: {target.instance_id} · {target.name or '-'} · {history}"
         )
+
+    def _take_inventory_action(self) -> None:
+        if self._profile_id is None:
+            self.profile_requested.emit()
+        elif self._inventory_issue:
+            self.reload()
+        else:
+            self._clear_filters()
 
     def _show_target_menu(self, target: Ec2Target, button: QPushButton) -> None:
         self._select_target(target.instance_id)
@@ -926,8 +955,7 @@ class RdsPage(QWidget):
         title_block = page_heading(
             "RDS", "터널 연결 정보를 저장하고 필요할 때 다시 사용할 수 있습니다."
         )
-        heading.addLayout(title_block)
-        heading.addStretch()
+        heading.addLayout(title_block, 1)
         self.new_button = QPushButton("+ 새 터널")
         self.new_button.setObjectName("rds_new")
         self.new_button.setProperty("variant", "primary")
@@ -1195,7 +1223,6 @@ class RdsPage(QWidget):
             self.clone_button,
             self.delete_button,
             self.save_button,
-            self.connection_button,
         ):
             button.setProperty("action_button", True)
         self.delete_button.clicked.connect(self.delete_selected)
@@ -1768,7 +1795,6 @@ class RdsPage(QWidget):
             )
             self.copy_address_button.setProperty("local_address", address)
             self.copy_address_button.setEnabled(True)
-            self.notice_raised.emit("RDS 터널을 시작했습니다.")
             self.refresh_active()
             self._poll_timer.start()
         elif result.state is OperationState.CANCELLED:
@@ -1832,8 +1858,9 @@ class RdsPage(QWidget):
             widget = ActiveTunnelRow(summary)
             widget.copied.connect(self._address_copied)
             widget.stop_requested.connect(self.stop_operation)
-            row.setSizeHint(widget.sizeHint())
             self.active_list.setItemWidget(row, widget)
+            widget.ensurePolished()
+            row.setSizeHint(widget.sizeHint())
             summaries.append(summary)
         if all_active:
             rows_height = sum(
@@ -2049,6 +2076,8 @@ class RdsPage(QWidget):
         selected = self._selected_id is not None
         relay_available = self._relay_available()
         operation_id = self._selected_operation_id()
+        connection_action = "터널 종료" if operation_id is not None else "연결 시작"
+        self.connection_button.setText(connection_action)
         self.delete_button.setEnabled(
             (selected or self._draft_visible) and not self._connection_busy
         )
@@ -2059,7 +2088,7 @@ class RdsPage(QWidget):
         set_button_icon(
             self.connection_button,
             "common-stop.svg" if operation_id is not None else "common-start.svg",
-            tooltip="연결 종료" if operation_id is not None else "연결 시작",
+            tooltip=connection_action,
             color="#ffffff",
         )
         self.connection_button.setProperty(
@@ -2127,9 +2156,9 @@ class RdsPage(QWidget):
             )
 
     def _layout_editor_actions(self) -> None:
-        self.editor_actions.addWidget(self.copy_address_button, 0, 0)
+        self.editor_actions.addWidget(self.save_button, 0, 0)
         self.editor_actions.setColumnStretch(1, 1)
-        self.editor_actions.addWidget(self.save_button, 0, 2)
+        self.editor_actions.addWidget(self.copy_address_button, 0, 2)
         self.editor_actions.addWidget(self.connection_button, 0, 3)
 
     def _place_editor_actions(self, *, outside_scroll: bool) -> None:

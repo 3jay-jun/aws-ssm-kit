@@ -1,7 +1,7 @@
 """Shared row-selection painting for data tables."""
 
 from PySide6.QtCore import QModelIndex, QPersistentModelIndex, QRect, QSignalBlocker, Qt
-from PySide6.QtGui import QColor, QPainter, QPalette
+from PySide6.QtGui import QColor, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (
     QCheckBox,
     QStyle,
@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 
 
 class FirstColumnSelectionDelegate(QStyledItemDelegate):
-    """Draw one selection bar per row instead of one focus mark per cell."""
+    """Distinguish selected rows from the cell receiving keyboard input."""
 
     def paint(
         self,
@@ -22,10 +22,10 @@ class FirstColumnSelectionDelegate(QStyledItemDelegate):
     ) -> None:
         clean_option = QStyleOptionViewItem(option)
         selected = bool(clean_option.state & QStyle.StateFlag.State_Selected)
+        focused = bool(clean_option.state & QStyle.StateFlag.State_HasFocus)
         clean_option.palette.setColor(QPalette.ColorRole.Highlight, QColor("#eff6ff"))
         clean_option.palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#172033"))
-        # Let the stylesheet paint the full selected cell, including its padding.
-        # The first-column bar supplies the row focus cue without a native inset.
+        # Paint the full selected cell first, then draw the focus mark above it.
         clean_option.state &= ~QStyle.StateFlag.State_HasFocus
         super().paint(painter, clean_option, index)
         if selected and index.column() == 0:
@@ -34,6 +34,11 @@ class FirstColumnSelectionDelegate(QStyledItemDelegate):
                 QRect(option.rect.left(), option.rect.top(), 3, option.rect.height()),
                 QColor("#2563eb"),
             )
+            painter.restore()
+        if focused:
+            painter.save()
+            painter.setPen(QPen(QColor("#1d4ed8"), 2))
+            painter.drawRect(option.rect.adjusted(2, 2, -2, -2))
             painter.restore()
 
 
